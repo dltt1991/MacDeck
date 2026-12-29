@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <UIKit/UIGestureRecognizerSubclass.h>
 #import "Link.h"
 #import "Player.h"
 #import "DeckStyle.h"
@@ -14,6 +15,31 @@ static UIColor *color(int rgb){
   default:return tone(Ink);
  }
 }
+static const CGFloat defaultScrollSpeed=.5;
+static const BOOL defaultReverseScroll=YES;
+
+// A two-finger tap can end with just one finger on the glass. Retain the
+// original midpoint, leaving movement and timing recognition to UIKit.
+@interface DeckSecondaryTap:UITapGestureRecognizer
+@property CGPoint midpoint;
+@property BOOL hasPair,extraContact;
+@end
+@implementation DeckSecondaryTap
+-(void)recordContacts:(NSSet<UITouch*>*)contacts{
+ if(contacts.count>2){_extraContact=YES;return;}
+ if(contacts.count!=2||_hasPair)return;
+ NSArray<UITouch*> *pair=contacts.allObjects;
+ CGPoint a=[pair[0] locationInView:self.view],b=[pair[1] locationInView:self.view];
+ _midpoint=CGPointMake((a.x+b.x)/2,(a.y+b.y)/2);_hasPair=YES;
+}
+-(void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event{
+ [super touchesBegan:touches withEvent:event];
+ [self recordContacts:[event touchesForGestureRecognizer:self]];
+}
+-(void)reset{
+ [super reset];_hasPair=_extraContact=NO;
+}
+@end
 @interface DeckPanel:UIView
 @end
 @implementation DeckPanel
@@ -152,7 +178,12 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 @property CGPoint padCursor,lastTouch;
 @property double lastGesture,lastReceipt;
 @property NSInteger panKind;
-@property CGPoint holdPoint,scrollVelocity,threeDelta;
+@property CGPoint holdPoint,scrollVelocity,scrollRemainder,threeDelta,threePoint;
+@property CGFloat scrollSpeed;
+@property BOOL reverseScroll;
+@property UISlider *speedSlider;
+@property UISwitch *reverseSwitch;
+@property UILabel *speedText;
 @property double lastScroll;
 @property BOOL threeSent;
 @property UILabel *empty;
@@ -224,6 +255,9 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  _inputChoices=@[@"直接触控",@"触控板",@"锁定"];
  _qualityChoices=@[@"自动",@"流畅",@"均衡",@"高清",@"原画"];
  NSUserDefaults *settings=NSUserDefaults.standardUserDefaults;
+ NSDictionary *scroll=[settings dictionaryForKey:@"scrollOptions"];
+ _scrollSpeed=scroll[@"speed"]?MIN(3,MAX(.25,[scroll[@"speed"] doubleValue])):defaultScrollSpeed;
+ _reverseScroll=scroll[@"reverse"]?[scroll[@"reverse"] boolValue]:defaultReverseScroll;
  NSNumber *mode=[settings objectForKey:@"inputMode17"];
  _inputMode=mode?MIN(2,MAX(0,mode.integerValue)):([settings integerForKey:@"inputMode"]==2?2:1);
  _qualityMode=MAX(0,MIN(4,[settings integerForKey:@"streamQuality"]));
@@ -313,6 +347,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 }
 -(void)dismissChoices{
  [_menuCard removeFromSuperview];_menuCard=nil;_menuBackdrop.hidden=YES;
+ _speedSlider=nil;_reverseSwitch=nil;_speedText=nil;
  _qualityInfo=nil;_touchHint=nil;[self refreshChoices];
 }
 -(void)chooseOption:(UIButton*)row{
@@ -320,15 +355,48 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  else if(_menuCard.tag==2){_qualityMode=row.tag;[self qualityChanged];}
  [self dismissChoices];
 }
+-(void)refreshScrollControls{
+ _speedSlider.value=_scrollSpeed;_reverseSwitch.on=_reverseScroll;
+ _speedText.text=[NSString stringWithFormat:@"%.2f×",_scrollSpeed];
+ _speedSlider.accessibilityValue=_speedText.text;
+}
+-(void)changeScroll:(UIControl*)control{
+ if(control==_speedSlider)_scrollSpeed=round(_speedSlider.value*20)/20.;
+ else if(control==_reverseSwitch)_reverseScroll=_reverseSwitch.on;
+ else {_scrollSpeed=defaultScrollSpeed;_reverseScroll=defaultReverseScroll;}
+ [self refreshScrollControls];
+ [NSUserDefaults.standardUserDefaults setObject:@{@"speed":@(_scrollSpeed),@"reverse":@(_reverseScroll)} forKey:@"scrollOptions"];
+}
+-(void)addScrollControls{
+ UIView *rule=[[UIView alloc]initWithFrame:CGRectMake(20,253,310,1)];
+ rule.backgroundColor=tone(Edge);[_menuCard addSubview:rule];
+ [_menuCard addSubview:[self text:@"双指滚动灵敏度" rect:CGRectMake(20,267,142,32) size:16 tint:0xf2f6ff]];
+ _speedText=[self text:@"" rect:CGRectMake(163,267,80,32) size:16 tint:0x60e3be];
+ _speedText.font=[UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightSemibold];[_menuCard addSubview:_speedText];
+ UIButton *reset=[self button:@"恢复默认" rect:CGRectMake(246,261,94,44) action:@selector(changeScroll:)];
+ reset.tag=620;reset.backgroundColor=UIColor.clearColor;reset.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+ [reset setTitleColor:tone(Iris) forState:UIControlStateNormal];[_menuCard addSubview:reset];
+ _speedSlider=[[UISlider alloc]initWithFrame:CGRectMake(20,302,310,42)];
+ _speedSlider.minimumValue=.25;_speedSlider.maximumValue=3;_speedSlider.minimumTrackTintColor=tone(Cyan);
+ _speedSlider.maximumTrackTintColor=tone(Control);_speedSlider.accessibilityLabel=@"双指滚动灵敏度";
+ [_speedSlider addTarget:self action:@selector(changeScroll:) forControlEvents:UIControlEventValueChanged];[_menuCard addSubview:_speedSlider];
+ [_menuCard addSubview:[self text:@"反向滚动" rect:CGRectMake(20,353,200,26) size:16 tint:0xf2f6ff]];
+ [_menuCard addSubview:[self text:@"相对于 Mac 的滚动方向" rect:CGRectMake(20,381,250,22) size:13 tint:0x95a8c4]];
+ _reverseSwitch=[[UISwitch alloc]initWithFrame:CGRectZero];_reverseSwitch.center=CGPointMake(301,377);
+ _reverseSwitch.onTintColor=tone(Accent);_reverseSwitch.accessibilityLabel=@"反向滚动";
+ _reverseSwitch.backgroundColor=tone(Control);_reverseSwitch.layer.cornerRadius=16;
+ [_reverseSwitch addTarget:self action:@selector(changeScroll:) forControlEvents:UIControlEventValueChanged];[_menuCard addSubview:_reverseSwitch];
+ [self refreshScrollControls];
+}
 -(void)showChoices:(UIButton*)sender{
  BOOL input=sender==_inputButton;
  NSInteger kind=input?1:2;
  BOOL close=_menuCard.tag==kind;
  [self dismissChoices];if(close||_drawer.hidden)return;
  NSArray *choices=input?_inputChoices:(_nativeVideo?_qualityChoices:[_qualityChoices subarrayWithRange:NSMakeRange(0,4)]);
- NSArray *notes=input?@[@"点按操作 · 长按右键",@"滑动指针 · 长按拖动",@"仅查看画面"]:@[@"随网络和解码负载调整",@"优先降低延迟",@"兼顾清晰度和延迟",@"优先显示细节",@"采集分辨率 · 最高 12 帧/秒"];
+ NSArray *notes=input?@[@"点按操作 · 双指轻点右键",@"滑动指针 · 长按拖动",@"仅查看画面"]:@[@"随网络和解码负载调整",@"优先降低延迟",@"兼顾清晰度和延迟",@"优先显示细节",@"采集分辨率 · 最高 12 帧/秒"];
  NSInteger current=input?_inputMode:_qualityMode;
- CGFloat h=(input?96:116)+choices.count*52;
+ CGFloat h=input?421:116+choices.count*52;
  CGFloat x=_drawer.frame.origin.x+CGRectGetMidX(sender.frame)-175;
  _menuCard=[[UIView alloc]initWithFrame:CGRectMake(x,564-h,350,h)];
  _menuCard.tag=kind;_menuCard.layer.cornerRadius=20;_menuCard.backgroundColor=tone(Surface);
@@ -349,9 +417,9 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
   UILabel *note=[self text:notes[i] rect:CGRectMake(96,0,193,48) size:14 tint:0x95a8c4];[row addSubview:note];
   if(chosen)[row addSubview:[self text:@"✓" rect:CGRectMake(298,0,28,48) size:18 tint:0x60e3be]];
  }
- UILabel *info=[self text:sender.accessibilityHint?:@"" rect:CGRectMake(20,h-(input?43:62),310,input?34:54) size:14 tint:0x95a8c4];
+ UILabel *info=[self text:sender.accessibilityHint?:@"" rect:CGRectMake(20,input?202:h-62,310,input?44:54) size:14 tint:0x95a8c4];
  info.numberOfLines=2;[_menuCard addSubview:info];
- if(input){_touchHint=info;[self updateHint];}else _qualityInfo=info;
+ if(input){_touchHint=info;[self updateHint];[self addScrollControls];}else _qualityInfo=info;
  UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification,heading);
 }
 -(void)layoutTiles{
@@ -539,11 +607,13 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc]initWithTarget:self action:@selector(screenTap:)];
  UILongPressGestureRecognizer *hold=[[UILongPressGestureRecognizer alloc]initWithTarget:self action:@selector(hold:)];
  hold.minimumPressDuration=.38;hold.allowableMovement=10;
- UITapGestureRecognizer *secondary=[[UITapGestureRecognizer alloc]initWithTarget:self action:@selector(twoTap:)];
+ DeckSecondaryTap *secondary=[[DeckSecondaryTap alloc]initWithTarget:self action:@selector(twoTap:)];
  secondary.numberOfTouchesRequired=2;
  [_display addGestureRecognizer:secondary];
  UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc]initWithTarget:self action:@selector(pan:)];
  pan.maximumNumberOfTouches=3;
+ [tap requireGestureRecognizerToFail:secondary];
+ [secondary requireGestureRecognizerToFail:pan];
  [_display addGestureRecognizer:tap];[_display addGestureRecognizer:hold];[_display addGestureRecognizer:pan];
  [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(suspended:) name:UIApplicationWillResignActiveNotification object:nil];
  [self makeOverlay];[self makeEditor];
@@ -878,7 +948,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 }
 -(void)updateHint{
  _inputButton.accessibilityHint=_hostLocked?@"Mac 已锁定触控":(!_touchOK?@"请在 Mac 点「触控授权」":(_inputMode==2?@"仅查看画面":(_inputMode==1?@"长按拖动 · 双指轻点右键":@"长按右键 · 双指滚动")));
- _touchHint.text=_inputButton.accessibilityHint;
+ _touchHint.text=_touchOK&&_inputMode!=2?@"双指轻点右键  ·  三指左右切换桌面\n三指上滑调度中心  ·  下滑查看应用窗口":_inputButton.accessibilityHint;
 }
 -(void)paintCursor{
  [UIView performWithoutAnimation:^{
@@ -965,9 +1035,9 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  CGPoint p=_inputMode==1?_padCursor:[g locationInView:_display];
  [self sendTouch:@"tap" point:p delta:CGPointZero];
 }
--(void)twoTap:(UITapGestureRecognizer*)g{
- if(![self canTouch]||_dragging)return;
- CGPoint p=_inputMode==1?_padCursor:[g locationInView:_display];
+-(void)twoTap:(DeckSecondaryTap*)g{
+ if(![self canTouch]||_dragging||g.extraContact)return;
+ CGPoint p=_inputMode==1?_padCursor:(g.hasPair?g.midpoint:[g locationInView:_display]);
  [self sendTouch:@"right" point:p delta:CGPointZero];
 }
 -(BOOL)dragInTransit:(UIGestureRecognizer*)g{
@@ -981,7 +1051,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  if(![self canTouch]||g.state==UIGestureRecognizerStateCancelled||g.state==UIGestureRecognizerStateFailed){[self cancelTouch];return;}
  CGPoint p=[g locationInView:_display];
  if(_inputMode!=1){
-  if(g.state==UIGestureRecognizerStateBegan)[self sendTouch:@"right" point:p delta:CGPointZero];
+  if(g.state==UIGestureRecognizerStateBegan&&g.numberOfTouches==1)[self sendTouch:@"right" point:p delta:CGPointZero];
   return;
  }
  if(g.state==UIGestureRecognizerStateBegan){
@@ -1009,7 +1079,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  if(MAX(x,y)<46||MAX(x,y)<1.25*MIN(x,y))return;
  _threeSent=YES;
  NSString *op=x>y?(_threeDelta.x<0?@"nextSpace":@"previousSpace"):(_threeDelta.y<0?@"overview":@"appWindows");
- [self sendTouch:op point:_padCursor delta:CGPointZero];
+ [self sendTouch:op point:_threePoint delta:CGPointZero];
 }
 -(void)pan:(UIPanGestureRecognizer*)g{
  if([self dragInTransit:g]){[g setTranslation:CGPointZero inView:_display];return;}
@@ -1019,7 +1089,8 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  CGPoint p=[g locationInView:_display],delta=[g translationInView:_display];
  NSInteger fingers=g.numberOfTouches;
  if(g.state==UIGestureRecognizerStateBegan){
-  _panKind=fingers;_threeSent=NO;_threeDelta=CGPointZero;_scrollVelocity=CGPointZero;
+  _panKind=fingers;_threeSent=NO;_threeDelta=CGPointZero;_scrollVelocity=_scrollRemainder=CGPointZero;
+  if(fingers==3)_threePoint=track?_padCursor:[self bounded:p];
   if(_panKind==1&&!track){
    if(!CGRectContainsPoint([self viewport],CGPointMake(p.x-delta.x,p.y-delta.y))){_panKind=0;return;}
    _relativeDrag=NO;_dragging=YES;[self sendTouch:@"down" point:CGPointMake(p.x-delta.x,p.y-delta.y) delta:CGPointZero];
@@ -1046,21 +1117,25 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  if(g.state==UIGestureRecognizerStateEnded){
   if(_dragging){_dragging=NO;[self sendTouch:@"up" point:p delta:CGPointZero];}
   if(track&&_panKind==1)[self advanceCursor:delta final:YES];
-  if(track&&_panKind==3)[self threeFinger:delta];
+  if(_panKind==3)[self threeFinger:delta];
   if(_panKind==2&&NSProcessInfo.processInfo.systemUptime-_lastScroll<.09&&hypot(_scrollVelocity.x,_scrollVelocity.y)>170)
    [self sendTouch:@"coast" point:track?_padCursor:_lastTouch delta:_scrollVelocity];
   _panKind=0;return;
  }
  if(!_panKind)return;
  // When fingers lift one at a time, never turn a swipe into a click or pointer move.
- if(fingers<_panKind)return;
+ if(fingers<_panKind){[g setTranslation:CGPointZero inView:_display];return;}
  if(fingers>_panKind){
-  if(_dragging){[self cancelTouch];return;}
-  _panKind=fingers;_scrollVelocity=CGPointZero;
+  if(_dragging){
+   [self cancelTouch];
+   if(fingers!=3)return;
+  }
+  _panKind=fingers;_scrollVelocity=_scrollRemainder=CGPointZero;
+  if(fingers==3){_threePoint=track?_padCursor:[self bounded:p];_threeDelta=CGPointZero;_threeSent=NO;}
   [g setTranslation:CGPointZero inView:_display];return;
  }
  if(_panKind==3){
-  if(track)[self threeFinger:delta];
+  [self threeFinger:delta];
   [g setTranslation:CGPointZero inView:_display];return;
  }
  if(track&&_panKind==1){
@@ -1069,8 +1144,14 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  if(g.state==UIGestureRecognizerStateChanged&&NSProcessInfo.processInfo.systemUptime-_lastGesture<.016)return;
  [g setTranslation:CGPointZero inView:_display];
  if(_panKind==2){
-  _scrollVelocity=[g velocityInView:_display];_lastScroll=NSProcessInfo.processInfo.systemUptime;
-  [self sendTouch:@"scroll" point:track?_padCursor:p delta:delta];
+  // Apply the same signed gain to the motion and its inertial tail. Keep
+  // subpixel travel across updates so low sensitivity still scrolls smoothly.
+  CGFloat scale=_reverseScroll?-_scrollSpeed:_scrollSpeed;
+  CGPoint velocity=[g velocityInView:_display];
+  _scrollVelocity=CGPointMake(velocity.x*scale,velocity.y*scale);_lastScroll=NSProcessInfo.processInfo.systemUptime;
+  CGFloat dx=delta.x*scale+_scrollRemainder.x,dy=delta.y*scale+_scrollRemainder.y;
+  _scrollRemainder=CGPointMake(dx-round(dx),dy-round(dy));
+  [self sendTouch:@"scroll" point:track?_padCursor:p delta:CGPointMake(round(dx),round(dy))];
  }else [self sendTouch:@"drag" point:p delta:CGPointZero];
 }
 

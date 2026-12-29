@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as tmp:
  s=s.replace(' if(d[@"dropCarry"]){' ,' if(d[@"dropCarry"]){fprintf(stderr,"command dropCarry\\n");')
  s=s.replace(' if(d[@"showMain"]){' ,' if(d[@"showMain"]){_screen.generation++;[self tick];return;} if(d[@"showMain"]){')
  s=s.replace('@"layout":layout,@"primary":@(_screen.primaryID!=0)','@"layout":(_screen.generation%2?@[@0,@0,@1470,@956,@-1024,@0,@1024,@768]:@[@-1024,@0,@1024,@768,@0,@0,@1470,@956]),@"primary":@(_screen.generation%2)')
- s=s.replace(' if(d[@"touch"]){' ,' if(d[@"touch"]){fprintf(stderr,"TOUCH %s %.3f %.3f\\n",[d[@"touch"] UTF8String],[d[@"x"] doubleValue],[d[@"y"] doubleValue]);return;')
+ s=s.replace(' if(d[@"touch"]){' ,' if(d[@"touch"]){if([d[@"touch"] isEqual:@"scroll"]||[d[@"touch"] isEqual:@"coast"])fprintf(stderr,"SCROLL %ld %ld\\n",(long)[d[@"dx"] integerValue],(long)[d[@"dy"] integerValue]);fprintf(stderr,"TOUCH %s %.3f %.3f\\n",[d[@"touch"] UTF8String],[d[@"x"] doubleValue],[d[@"y"] doubleValue]);return;')
  s=s.replace('Host *h=weak;',f'decision([code isEqualToString:@"{pin}"]);return;Host *h=weak;',1)
  s=s.replace('@"screen":@(_screen.jpeg.length>0)','@"screen":@YES')
  s=s.replace(' if([d[@"launch"]', ''' if(d[@"frame"]){[_link sendData:[NSData dataWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"fixture" ofType:@"jpg"]]];return;}
@@ -57,11 +57,11 @@ with tempfile.TemporaryDirectory() as tmp:
  p=Path('Pad.m');s=p.read_text().replace('@interface Deck:UIViewController','''@interface GestureFixture:NSObject
 @property UIGestureRecognizerState state;
 @property NSUInteger numberOfTouches;
-@property CGPoint point,delta;
+@property CGPoint point,delta,velocity;
 @end
 @implementation GestureFixture
 -(CGPoint)locationInView:(UIView*)v{return _point;}
--(CGPoint)velocityInView:(UIView*)v{return CGPointZero;}
+-(CGPoint)velocityInView:(UIView*)v{return _velocity;}
 -(CGPoint)translationInView:(UIView*)v{return _delta;}
 -(void)setTranslation:(CGPoint)d inView:(UIView*)v{_delta=d;}
 @end
@@ -112,10 +112,31 @@ with tempfile.TemporaryDirectory() as tmp:
    [self hold:(id)g];NSCAssert(self.padCursor.x==701,@"relative window drag");
    g.state=UIGestureRecognizerStateEnded;g.numberOfTouches=0;[self hold:(id)g];
    NSCAssert(!self.dragging,@"released");
-   [self twoTap:(id)g];
-   g.state=UIGestureRecognizerStateBegan;g.numberOfTouches=2;g.delta=CGPointMake(0,-21);[self pan:(id)g];
+   DeckSecondaryTap *secondary=nil;
+   for(UIGestureRecognizer *recognizer in self.display.gestureRecognizers)
+    if([recognizer isKindOfClass:DeckSecondaryTap.class])secondary=(DeckSecondaryTap*)recognizer;
+   NSCAssert(secondary.numberOfTouchesRequired==2,@"two-finger tap registered");
+   GestureFixture *other=[GestureFixture new];other.point=CGPointMake(352,264);
+   [secondary recordContacts:(id)[NSSet setWithObjects:g,other,nil]];
+   [self twoTap:secondary]; // trackpad uses the arrow
+   self.inputMode=0;[self refreshCursor];
+   other.point=CGPointMake(600,400);
+   [secondary recordContacts:(id)[NSSet setWithObject:other]];
+   [self twoTap:secondary]; // direct uses the original midpoint
+   [secondary recordContacts:(id)[NSSet setWithObjects:other,g,[GestureFixture new],nil]];
+   [self twoTap:secondary]; // a third contact must suppress the context menu
+   self.inputMode=1;[self refreshCursor];
+   NSCAssert(self.scrollSpeed==.5&&self.reverseScroll,@"reverse half-speed default");
+   g.state=UIGestureRecognizerStateBegan;g.numberOfTouches=2;g.delta=CGPointMake(0,-20);[self pan:(id)g];
    g.state=UIGestureRecognizerStateEnded;g.numberOfTouches=0;[self pan:(id)g];
-   for(NSValue *d in @[[NSValue valueWithCGPoint:CGPointMake(0,-55)],[NSValue valueWithCGPoint:CGPointMake(0,55)],[NSValue valueWithCGPoint:CGPointMake(-55,0)],[NSValue valueWithCGPoint:CGPointMake(55,0)]]){
+   for(int mode=1;mode>=0;mode--){
+    self.inputMode=mode;[self refreshCursor];
+    self.scrollSpeed=2;self.reverseScroll=YES;
+    g.velocity=CGPointMake(100,-200);
+    g.state=UIGestureRecognizerStateBegan;g.numberOfTouches=2;g.delta=CGPointMake(5,-12);[self pan:(id)g];
+    g.state=UIGestureRecognizerStateEnded;g.numberOfTouches=0;[self pan:(id)g];
+    g.velocity=CGPointZero;
+    for(NSValue *d in @[[NSValue valueWithCGPoint:CGPointMake(0,-55)],[NSValue valueWithCGPoint:CGPointMake(0,55)],[NSValue valueWithCGPoint:CGPointMake(-55,0)],[NSValue valueWithCGPoint:CGPointMake(55,0)]]){
     g.state=UIGestureRecognizerStateBegan;g.numberOfTouches=3;g.delta=d.CGPointValue;[self pan:(id)g];
     g.state=UIGestureRecognizerStateChanged;g.delta=d.CGPointValue;[self pan:(id)g];
     g.numberOfTouches=2;[self pan:(id)g];
@@ -123,6 +144,15 @@ with tempfile.TemporaryDirectory() as tmp:
     g.state=UIGestureRecognizerStateEnded;g.numberOfTouches=0;[self pan:(id)g];
     [self screenTap:(id)g];
    }
+   }
+   self.scrollSpeed=.25;self.reverseScroll=NO;
+   for(int j=0;j<4;j++){
+    self.lastGesture=0;
+    g.state=j?UIGestureRecognizerStateChanged:UIGestureRecognizerStateBegan;
+    g.numberOfTouches=2;g.delta=CGPointMake(0,1);[self pan:(id)g];
+   }
+   g.state=UIGestureRecognizerStateEnded;g.numberOfTouches=0;[self pan:(id)g];
+   self.scrollSpeed=1;
    self.inputMode=2;[self refreshCursor];
    NSCAssert(!self.hideRemote&&self.arrow.hidden,@"view only restores captured cursor");
    [self sendTouch:@"right" point:CGPointMake(512,384) delta:CGPointZero];
@@ -135,11 +165,18 @@ with tempfile.TemporaryDirectory() as tmp:
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{
    [self.inputButton sendActionsForControlEvents:UIControlEventTouchUpInside];
    NSCAssert(self.menuCard && ![self canTouch],@"input popup");
+   self.speedSlider.value=1.5;[self.speedSlider sendActionsForControlEvents:UIControlEventValueChanged];
+   self.reverseSwitch.on=NO;[self.reverseSwitch sendActionsForControlEvents:UIControlEventValueChanged];
+   NSDictionary *saved=[NSUserDefaults.standardUserDefaults dictionaryForKey:@"scrollOptions"];
+   NSCAssert([saved[@"speed"] doubleValue]==1.5&&[saved[@"reverse"] isEqual:@NO],@"saved scroll options");
    for(UIButton *row in self.menuCard.subviews)if([row isKindOfClass:UIButton.class]&&row.tag==1){
     [row sendActionsForControlEvents:UIControlEventTouchUpInside];break;
    }
    NSCAssert(self.inputMode==1&&!self.menuCard,@"input option");
    [self.inputButton sendActionsForControlEvents:UIControlEventTouchUpInside];
+   NSCAssert(self.speedSlider.value==1.5&&!self.reverseSwitch.on,@"reopen options");
+   [(UIButton*)[self.menuCard viewWithTag:620] sendActionsForControlEvents:UIControlEventTouchUpInside];
+   NSCAssert(self.scrollSpeed==.5&&self.reverseScroll,@"reset scroll options");
    for(UIButton *row in self.menuCard.subviews)if([row isKindOfClass:UIButton.class]&&row.tag==0){
     [row sendActionsForControlEvents:UIControlEventTouchUpInside];break;
    }
@@ -223,10 +260,16 @@ with tempfile.TemporaryDirectory() as tmp:
  assert "command dropCarry" in (base/"build/test-encoder.log").read_text()
  events=events[:i]
  actions=[line.split()[1] for line in events[3:-3] if not line.startswith('TOUCH drag ')]
- assert actions==['down','up','right','scroll','overview','tap','appWindows','tap','nextSpace','tap','previousSpace','tap'],events
+ swipes=['overview','tap','appWindows','tap','nextSpace','tap','previousSpace','tap']
+ assert actions==['down','up','right','right','scroll']+(['scroll','coast']+swipes)*2+['scroll']*4,events
+ assert [e for e in events if e.startswith('TOUCH right')]==['TOUCH right 0.685 0.641','TOUCH right 0.250 0.250'],events
+ assert 'TOUCH overview 0.156 0.156' in events,events
+ scroll=[line for line in (base/'build/test-encoder.log').read_text().splitlines() if line.startswith('SCROLL ')]
+ assert scroll[:5]==['SCROLL 0 10']+['SCROLL -10 24','SCROLL -200 400']*2,scroll
+ assert sum(int(line.split()[-1]) for line in scroll[5:])==1,scroll
  assert events[-3:]==['TOUCH move 0.500 0.500','TOUCH tap 0.500 0.500','TOUCH move 0.988 0.622'],events
 
  log=(base/'build/test-encoder.log').read_text()
  levels=[line for line in log.splitlines() if line.startswith("LEVEL ")]
  assert levels[:4]==["LEVEL 2 1280 960","LEVEL 1 960 720","LEVEL 3 1600 1200","LEVEL 4 2048 1536"],levels
- print("PASS quality changes, playback, still and gestures",levels[:4])
+ print("PASS quality, playback, still, both three-finger modes, two-finger context menu, reverse half-speed, sensitivity, inertia and settings",levels[:4])
