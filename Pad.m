@@ -1,0 +1,739 @@
+#import <UIKit/UIKit.h>
+#import "Link.h"
+#import "Player.h"
+#import "DeckStyle.h"
+static UIColor *color(int rgb){
+ switch(rgb){
+  case 0x09111e:return tone(Canvas);
+  case 0x131f30:case 0x152337:return tone(Surface);
+  case 0x203149:return tone(Control);
+  case 0x60e3be:case 0x66e0c3:return tone(Cyan);
+  case 0x86afff:return tone(Iris);
+  case 0x93a8c4:case 0x95a8c4:return tone(Muted);
+  default:return tone(Ink);
+ }
+}
+@interface DeckPanel:UIView
+@end
+@implementation DeckPanel
+@end
+@interface Chart:UIView
+@property NSMutableArray *values;
+@property DeckTone series;
+@end
+@implementation Chart
+-(void)add:(double)x{
+ if(!_values)_values=[NSMutableArray array];[_values addObject:@(x)];if(_values.count>60)[_values removeObjectAtIndex:0];[self setNeedsDisplay];
+}
+-(void)drawRect:(CGRect)rect{
+ drawHistory(UIGraphicsGetCurrentContext(),self.bounds.size,_values,_series);
+}
+@end
+// Screen coordinates are logical Mac points. The iPad board is aspect-fit.
+static CGRect deckScreen(NSArray *a,int n){
+ return CGRectMake([a[n] doubleValue],[a[n+1] doubleValue],[a[n+2] doubleValue],[a[n+3] doubleValue]);
+}
+static CGRect deckViewport(CGRect board,NSArray *layout){
+ if(layout.count!=8)return board;
+ CGRect r=deckScreen(layout,0);
+ if(CGRectIsEmpty(r))return board;
+ CGFloat scale=MIN(board.size.width/r.size.width,board.size.height/r.size.height);
+ CGFloat w=r.size.width*scale,h=r.size.height*scale;
+ return CGRectMake(CGRectGetMidX(board)-w/2,CGRectGetMidY(board)-h/2,w,h);
+}
+static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
+ if(layout.count!=8)return NO;
+ CGRect a=deckScreen(layout,0),b=deckScreen(layout,4);
+ if(CGRectIsEmpty(a)||CGRectIsEmpty(b))return NO;
+ CGFloat x=a.origin.x+(p.x-v.origin.x)*a.size.width/v.size.width;
+ CGFloat y=a.origin.y+(p.y-v.origin.y)*a.size.height/v.size.height;
+ BOOL left=x<CGRectGetMinX(a)&&CGRectGetMinX(a)==CGRectGetMaxX(b);
+ BOOL right=x>CGRectGetMaxX(a)&&CGRectGetMaxX(a)==CGRectGetMinX(b);
+ BOOL up=y<CGRectGetMinY(a)&&CGRectGetMinY(a)==CGRectGetMaxY(b);
+ BOOL down=y>CGRectGetMaxY(a)&&CGRectGetMaxY(a)==CGRectGetMinY(b);
+ if((left||right)&&y>=MAX(a.origin.y,b.origin.y)&&y<MIN(CGRectGetMaxY(a),CGRectGetMaxY(b)))
+  x=left?CGRectGetMaxX(b)-12:b.origin.x+12;
+ else if((up||down)&&x>=MAX(a.origin.x,b.origin.x)&&x<MIN(CGRectGetMaxX(a),CGRectGetMaxX(b)))
+  y=up?CGRectGetMaxY(b)-12:b.origin.y+12;
+ else return NO;
+ *landing=CGPointMake((x-b.origin.x)/b.size.width,(y-b.origin.y)/b.size.height);
+ return YES;
+}
+// Keep a full touch target around a narrow, translucent edge tab.
+@interface ScreenTab:UIButton
+@property CGFloat direction;
+@end
+@implementation ScreenTab
+-(void)setHighlighted:(BOOL)value{[super setHighlighted:value];[self setNeedsDisplay];}
+-(void)drawRect:(CGRect)rect{
+ CGContextRef ctx=UIGraphicsGetCurrentContext();
+ CGContextTranslateCTM(ctx,CGRectGetMidX(self.bounds),CGRectGetMidY(self.bounds));
+ CGContextRotateCTM(ctx,_direction);
+ UIBezierPath *tab=[UIBezierPath bezierPathWithRoundedRect:CGRectMake(-3,-32,32,64) cornerRadius:13];
+ [[UIColor colorWithWhite:.04 alpha:self.highlighted?.58:.12] setFill];[tab fill];
+ [[UIColor colorWithWhite:1 alpha:self.highlighted?.65:.17] setStroke];[tab stroke];
+ UIBezierPath *arrow=[UIBezierPath bezierPath];
+ [arrow moveToPoint:CGPointMake(7,-7)];[arrow addLineToPoint:CGPointMake(14,0)];[arrow addLineToPoint:CGPointMake(7,7)];
+ arrow.lineWidth=2.5;arrow.lineCapStyle=kCGLineCapRound;arrow.lineJoinStyle=kCGLineJoinRound;
+ [[UIColor colorWithWhite:1 alpha:self.highlighted?1:.38] setStroke];[arrow stroke];
+}
+@end
+@interface Deck:UIViewController
+@property NSArray *layout;
+@property BOOL primary,switching,landOnFrame;
+@property BOOL supportsCarry,relativeDrag,passiveSwitch;
+@property NSUInteger carrySeq;
+@property CGPoint landing;
+@property NSNumber *oldToken;
+@property ScreenTab *swapButton;
+@property UILabel *sourceLabel;
+@property Link *link;
+@property UIView *board;
+@property UILabel *status,*cpu,*mem,*network,*disk,*notice;
+@property Chart *a,*b;
+@property NSMutableArray *tiles;
+@property UIButton *switcher;
+@property UIImageView *display;
+@property Player *player;
+@property BOOL supportsMotion;
+@property double pingAt;
+@property BOOL gotVideo;
+@property BOOL viewing,ready,connected;
+@property double requested,opened;
+@property UISegmentedControl *theme;
+@property UIButton *floating;
+@property UIView *drawer;
+
+@property UIButton *returnButton,*collapseButton;
+
+@property NSString *screenNote;
+@property UISegmentedControl *inputMode;
+@property UILabel *touchHint;
+@property UIView *finger,*arrow;
+@property BOOL cursorCapable,localCursor,hideRemote;
+@property double lastMoveSent;
+@property NSNumber *targetDisplay,*targetGeneration;
+@property BOOL touchOK,hostLocked,dragging,fastPointer;
+@property NSUInteger inputSeq,retries;
+@property uint32_t stillSerial;
+@property NSMutableData *incoming;
+@property double retryAt;
+@property CGPoint padCursor,lastTouch;
+@property double lastGesture,lastReceipt;
+@property NSInteger panKind;
+@property CGPoint holdPoint,scrollVelocity,threeDelta;
+@property double lastScroll;
+@property BOOL threeSent;
+@property UILabel *empty;
+@end
+@implementation Deck
+-(UILabel*)text:(NSString*)s rect:(CGRect)r size:(int)size tint:(int)t{
+ UILabel *l=[[UILabel alloc]initWithFrame:r];l.font=[UIFont systemFontOfSize:size weight:UIFontWeightSemibold];l.tag=t;l.textColor=color(t);l.text=s;l.adjustsFontSizeToFitWidth=YES;[_board addSubview:l];return l;
+}
+-(UIButton*)button:(NSString*)name rect:(CGRect)r action:(SEL)action{
+ UIButton *b=[UIButton buttonWithType:UIButtonTypeCustom];b.frame=r;[b setTitle:name forState:UIControlStateNormal];b.backgroundColor=color(0x203149);b.layer.cornerRadius=12;b.titleLabel.font=[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];[b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];[_board addSubview:b];return b;
+}
+-(void)panel:(CGRect)rect{
+ UIView *v=[[DeckPanel alloc]initWithFrame:rect];v.backgroundColor=color(0x131f30);v.layer.cornerRadius=18;v.layer.borderWidth=1;[_board addSubview:v];
+}
+-(Chart*)chart:(int)x tint:(int)t{
+ Chart *c=[[Chart alloc]initWithFrame:CGRectMake(x,214,426,101)];c.backgroundColor=UIColor.clearColor;c.series=t==0x60e3be?Cyan:Iris;[_board addSubview:c];return c;
+}
+-(void)styleButton:(UIButton*)b{
+ b.backgroundColor=color([_tiles containsObject:b]?0x152337:0x203149);
+ [b setTitleColor:color(0xf2f6ff) forState:UIControlStateNormal];
+ if(b==_switcher){
+  b.backgroundColor=tone(Accent);[b setTitleColor:tone(OnAccent) forState:UIControlStateNormal];
+ }
+ if([_tiles containsObject:b]){
+  b.layer.cornerRadius=16;b.layer.borderWidth=1;b.layer.borderColor=tone(Edge).CGColor;
+ }
+ [b setTitleColor:[tone(Ink) colorWithAlphaComponent:.45] forState:UIControlStateHighlighted];
+ for(UIView *child in b.subviews)if([child isKindOfClass:UILabel.class]&&child.tag>0)((UILabel*)child).textColor=color((int)child.tag);
+}
+-(void)applyTheme{
+ lightMode=_theme.selectedSegmentIndex==0;
+ [NSUserDefaults.standardUserDefaults setBool:lightMode forKey:@"lightMode"];
+ self.view.backgroundColor=color(0x09111e);
+ _theme.tintColor=tone(Accent);
+ [_theme setTitleTextAttributes:@{NSForegroundColorAttributeName:color(0xf2f6ff),NSFontAttributeName:[UIFont boldSystemFontOfSize:16]} forState:UIControlStateNormal];
+ [_theme setTitleTextAttributes:@{NSForegroundColorAttributeName:tone(OnAccent)} forState:UIControlStateSelected];
+ if(@available(iOS 13.0,*))_theme.selectedSegmentTintColor=_theme.tintColor;
+ for(UIView *v in _board.subviews){
+  if([v isKindOfClass:DeckPanel.class]){v.backgroundColor=tone(Surface);v.layer.borderColor=tone(Edge).CGColor;}
+  if([v isKindOfClass:UILabel.class])((UILabel*)v).textColor=color((int)v.tag);
+  if(v!=_swapButton&&[v isKindOfClass:UIButton.class])[self styleButton:(UIButton*)v];
+ }
+ _drawer.backgroundColor=[color(0x09111e) colorWithAlphaComponent:.97];
+ _sourceLabel.textColor=tone(Cyan);
+ [self styleButton:_returnButton];[self styleButton:_collapseButton];
+ _floating.backgroundColor=[color(0x131f30) colorWithAlphaComponent:.88];
+ _floating.layer.borderWidth=1;_floating.layer.borderColor=[color(0x95a8c4) colorWithAlphaComponent:.5].CGColor;
+ for(int i=0;i<4;i++)[_floating viewWithTag:700+i].backgroundColor=color(0x60e3be);
+ _inputMode.tintColor=tone(Accent);
+ if(@available(iOS 13.0,*))_inputMode.selectedSegmentTintColor=tone(Accent);
+ [_inputMode setTitleTextAttributes:@{NSForegroundColorAttributeName:tone(Ink),NSFontAttributeName:[UIFont boldSystemFontOfSize:15]} forState:UIControlStateNormal];
+ [_inputMode setTitleTextAttributes:@{NSForegroundColorAttributeName:tone(OnAccent)} forState:UIControlStateSelected];
+ _touchHint.textColor=tone(Muted);
+ _drawer.layer.borderWidth=1;_drawer.layer.borderColor=tone(Edge).CGColor;
+ [_a setNeedsDisplay];[_b setNeedsDisplay];
+}
+// The display and controls share the 1024 x 768 coordinate space.
+-(void)makeOverlay{
+ _drawer=[[UIView alloc]initWithFrame:CGRectMake(20,447,984,303)];
+ _drawer.layer.cornerRadius=25;_drawer.layer.shadowOpacity=.24;
+ _drawer.layer.shadowOffset=CGSizeMake(0,3);_drawer.layer.shadowRadius=14;
+ _drawer.hidden=YES;[_board addSubview:_drawer];
+ _sourceLabel=[self text:@"副屏" rect:CGRectMake(24,9,124,46) size:19 tint:0x60e3be];
+ [_drawer addSubview:_sourceLabel];
+ _swapButton=[[ScreenTab alloc]initWithFrame:CGRectZero];
+ _swapButton.hidden=YES;_swapButton.opaque=NO;_swapButton.clipsToBounds=YES;
+ _swapButton.backgroundColor=UIColor.clearColor;
+ [_swapButton addTarget:self action:@selector(swapScreen) forControlEvents:UIControlEventTouchUpInside];
+ [_board addSubview:_swapButton];
+ _inputMode=[[UISegmentedControl alloc]initWithItems:@[@"直接触控",@"触控板",@"锁定"]];
+ _inputMode.frame=CGRectMake(158,12,300,40);
+ NSUserDefaults *settings=NSUserDefaults.standardUserDefaults;
+ NSNumber *mode=[settings objectForKey:@"inputMode17"];
+ // Set the new default on upgrade, preserving an explicit safety lock.
+ _inputMode.selectedSegmentIndex=mode?MIN(2,MAX(0,mode.integerValue)):([settings integerForKey:@"inputMode"]==2?2:1);
+ [_inputMode addTarget:self action:@selector(modeChanged) forControlEvents:UIControlEventValueChanged];[_drawer addSubview:_inputMode];
+ _touchHint=[self text:@"" rect:CGRectMake(472,9,208,46) size:15 tint:0x95a8c4];[_drawer addSubview:_touchHint];
+ _padCursor=CGPointMake(512,384);
+ // The tip, not the center of the arrow, is the click location.
+ _arrow=[[UIView alloc]initWithFrame:CGRectMake(0,0,26,32)];
+ _arrow.opaque=NO;_arrow.backgroundColor=UIColor.clearColor;
+ _arrow.userInteractionEnabled=NO;_arrow.hidden=YES;
+ UIBezierPath *path=[UIBezierPath bezierPath];[path moveToPoint:CGPointMake(2,2)];
+ [path addLineToPoint:CGPointMake(3,24)];[path addLineToPoint:CGPointMake(9,18)];
+ [path addLineToPoint:CGPointMake(14,29)];[path addLineToPoint:CGPointMake(19,27)];
+ [path addLineToPoint:CGPointMake(14,16)];[path addLineToPoint:CGPointMake(23,16)];[path closePath];
+ CAShapeLayer *shape=[CAShapeLayer layer];shape.path=path.CGPath;
+ shape.fillColor=UIColor.blackColor.CGColor;shape.strokeColor=UIColor.whiteColor.CGColor;
+ shape.lineWidth=1.8;shape.lineJoin=kCALineJoinRound;shape.shadowPath=path.CGPath;
+ shape.shadowOpacity=.55;shape.shadowOffset=CGSizeMake(0,1);shape.shadowRadius=2;
+ [_arrow.layer addSublayer:shape];[_board insertSubview:_arrow aboveSubview:_display];
+ _board.clipsToBounds=YES;
+ _finger=[[UIView alloc]initWithFrame:CGRectMake(0,0,28,28)];
+ _finger.userInteractionEnabled=NO;_finger.hidden=YES;_finger.layer.cornerRadius=14;
+ _finger.layer.borderColor=tone(Cyan).CGColor;_finger.layer.borderWidth=2.5;
+ _finger.backgroundColor=[tone(Cyan) colorWithAlphaComponent:.24];
+ [_board insertSubview:_finger aboveSubview:_display];
+ _returnButton=[self button:@"返回监控" rect:CGRectMake(690,9,140,45) action:@selector(toggle)];
+ _collapseButton=[self button:@"收起  ↓" rect:CGRectMake(840,9,122,45) action:@selector(closeDrawer)];
+ [_drawer addSubview:_returnButton];[_drawer addSubview:_collapseButton];
+ _floating=[self button:@"" rect:CGRectMake(944,615,60,60) action:@selector(openDrawer)];
+ _floating.layer.cornerRadius=30;_floating.layer.shadowOpacity=.3;
+ _floating.layer.shadowOffset=CGSizeMake(0,2);_floating.layer.shadowRadius=6;
+ _floating.accessibilityLabel=@"展开快速启动";_floating.accessibilityHint=@"拖动可调整位置";
+ for(int i=0;i<4;i++){
+  UIView *dot=[[UIView alloc]initWithFrame:CGRectMake(17+(i%2)*15,17+(i/2)*15,11,11)];
+  dot.layer.cornerRadius=3;dot.userInteractionEnabled=NO;dot.tag=700+i;
+  [_floating addSubview:dot];
+ }
+ UIPanGestureRecognizer *drag=[[UIPanGestureRecognizer alloc]initWithTarget:self action:@selector(drag:)];
+ [_floating addGestureRecognizer:drag];_floating.hidden=YES;
+ NSString *saved=[NSUserDefaults.standardUserDefaults stringForKey:@"launcherPosition"];
+ if(saved.length)[self positionLauncher:CGPointFromString(saved)];
+}
+-(void)layoutScreenTab{
+ _swapButton.hidden=!_viewing||!_drawer.hidden||_switching||_landOnFrame||_layout.count!=8;
+ if(_swapButton.hidden)return;
+ CGRect a=deckScreen(_layout,0),b=deckScreen(_layout,4);
+ BOOL horizontal=CGRectGetMinX(b)>=CGRectGetMaxX(a)||CGRectGetMaxX(b)<=CGRectGetMinX(a);
+ BOOL forward=horizontal?CGRectGetMidX(b)>CGRectGetMidX(a):CGRectGetMidY(b)>CGRectGetMidY(a);
+ CGRect f=horizontal?CGRectMake(forward?978:0,346,46,76):CGRectMake(474,forward?722:0,76,46);
+ if(CGRectIntersectsRect(CGRectInset(_floating.frame,-8,-8),f)){
+  if(horizontal)f.origin.y-=112;else f.origin.x-=112;
+ }
+ _swapButton.frame=f;
+ _swapButton.direction=horizontal?(forward?0:M_PI):(forward?M_PI_2:-M_PI_2);
+ _swapButton.accessibilityLabel=_primary?@"切到副屏":@"切到主屏";
+ [_swapButton setNeedsDisplay];
+}
+-(void)positionLauncher:(CGPoint)p{
+ _floating.center=CGPointMake(MIN(982,MAX(42,p.x)),MIN(726,MAX(42,p.y)));[self layoutScreenTab];
+}
+-(void)drag:(UIPanGestureRecognizer*)g{
+ CGPoint d=[g translationInView:_board],c=_floating.center;
+ [self positionLauncher:CGPointMake(c.x+d.x,c.y+d.y)];[g setTranslation:CGPointZero inView:_board];
+ if(g.state==UIGestureRecognizerStateEnded){
+  [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(_floating.center) forKey:@"launcherPosition"];
+ }
+}
+-(void)layoutTiles{
+ BOOL expanded=_viewing&&!_drawer.hidden;
+ for(UIButton *b in _tiles){
+  NSInteger i=b.tag;
+  UIView *parent=expanded?_drawer:_board;
+  b.hidden=_viewing&&!expanded;
+  if(b.superview!=parent){
+   if(expanded)[_drawer addSubview:b];else [_board insertSubview:b belowSubview:_display];
+  }
+  b.frame=CGRectMake((expanded?16:36)+(i%5)*193,(expanded?62:496)+(i/5)*(expanded?117:124),180,111);
+ }
+}
+-(void)openDrawer{
+ if(!_viewing)return;
+ [self cancelTouch];[self updateHint];_arrow.hidden=YES;_floating.hidden=YES;_drawer.hidden=NO;[self layoutScreenTab];[self layoutTiles];
+ _drawer.transform=CGAffineTransformMakeTranslation(0,32);_drawer.alpha=0;
+ [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled()?0:.18 animations:^{
+  self.drawer.transform=CGAffineTransformIdentity;self.drawer.alpha=1;
+ }];
+}
+-(void)closeDrawer{
+ _drawer.hidden=YES;_floating.hidden=!_viewing;[self layoutScreenTab];[self layoutTiles];[self refreshCursor];
+}
+-(void)viewDidLoad{
+ [super viewDidLoad];self.view.backgroundColor=color(0x09111e);
+ _board=[[UIView alloc]initWithFrame:CGRectMake(0,0,1024,768)];[self.view addSubview:_board];
+ UIImageView *mark=[[UIImageView alloc]initWithImage:[UIImage imageNamed:@"Deck76"]];
+ mark.frame=CGRectMake(36,26,50,50);mark.layer.cornerRadius=13;mark.clipsToBounds=YES;[_board addSubview:mark];
+ [self text:@"MacDeck" rect:CGRectMake(99,23,151,54) size:31 tint:0xf2f6ff];
+ _status=[self text:@"" rect:CGRectMake(252,27,288,48) size:17 tint:0x66e0c3];
+ _theme=[[UISegmentedControl alloc]initWithItems:@[@"亮色",@"暗色"]];
+ _theme.frame=CGRectMake(550,28,128,46);
+ _theme.selectedSegmentIndex=[NSUserDefaults.standardUserDefaults boolForKey:@"lightMode"]?0:1;
+ [_theme addTarget:self action:@selector(applyTheme) forControlEvents:UIControlEventValueChanged];
+ [_board addSubview:_theme];
+ [self button:@"重新搜索" rect:CGRectMake(692,27,130,51) action:@selector(search)];
+ _switcher=[self button:@"扩展屏  ↗" rect:CGRectMake(836,27,152,51) action:@selector(toggle)];
+ [self panel:CGRectMake(36,100,466,234)];[self panel:CGRectMake(522,100,466,234)];
+ for(int i=0;i<2;i++){
+  int x=59+486*i;
+  [self text:i?@"内存  /  RAM":@"处理器  /  CPU" rect:CGRectMake(x,115,220,26) size:17 tint:0x95a8c4];
+  [self text:@"最近 60 秒" rect:CGRectMake(x+272,115,148,26) size:15 tint:0x95a8c4].textAlignment=NSTextAlignmentRight;
+ }
+ _cpu=[self text:@"—" rect:CGRectMake(58,142,420,65) size:48 tint:0x60e3be];
+ _mem=[self text:@"—" rect:CGRectMake(544,142,420,65) size:48 tint:0x86afff];
+ _cpu.font=_mem.font=[UIFont monospacedDigitSystemFontOfSize:46 weight:UIFontWeightSemibold];
+ _a=[self chart:56 tint:0x60e3be];_b=[self chart:542 tint:0x86afff];
+ [self panel:CGRectMake(36,350,569,76)];[self panel:CGRectMake(621,350,367,76)];
+ [self text:@"网络速率" rect:CGRectMake(59,365,90,46) size:17 tint:0x95a8c4];
+ _network=[self text:@"—" rect:CGRectMake(156,365,424,46) size:21 tint:0xdbe6fe];
+ _network.textAlignment=NSTextAlignmentRight;
+ [self text:@"可用磁盘" rect:CGRectMake(644,365,96,46) size:17 tint:0x95a8c4];
+ _disk=[self text:@"—" rect:CGRectMake(742,365,222,46) size:21 tint:0xdbe6fe];_disk.textAlignment=NSTextAlignmentRight;
+ _disk.font=_network.font=[UIFont monospacedDigitSystemFontOfSize:21 weight:UIFontWeightSemibold];
+ [self text:@"快速启动" rect:CGRectMake(38,442,200,43) size:23 tint:0xf2f6ff];
+ _notice=[self text:@"" rect:CGRectMake(243,442,743,43) size:16 tint:0x93a8c4];_notice.textAlignment=NSTextAlignmentRight;
+ _empty=[self text:@"连接 Mac 后，这里会显示可启动的应用" rect:CGRectMake(36,555,952,66) size:19 tint:0x95a8c4];
+ _empty.textAlignment=NSTextAlignmentCenter;
+ _tiles=[NSMutableArray array];_display=[[UIImageView alloc]initWithFrame:_board.bounds];_display.contentMode=UIViewContentModeScaleAspectFit;_display.backgroundColor=UIColor.blackColor;_display.hidden=YES;[_board addSubview:_display];
+ _display.userInteractionEnabled=YES;
+ _display.multipleTouchEnabled=YES;
+ UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc]initWithTarget:self action:@selector(screenTap:)];
+ UILongPressGestureRecognizer *hold=[[UILongPressGestureRecognizer alloc]initWithTarget:self action:@selector(hold:)];
+ hold.minimumPressDuration=.38;hold.allowableMovement=10;
+ UITapGestureRecognizer *secondary=[[UITapGestureRecognizer alloc]initWithTarget:self action:@selector(twoTap:)];
+ secondary.numberOfTouchesRequired=2;
+ [_display addGestureRecognizer:secondary];
+ UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc]initWithTarget:self action:@selector(pan:)];
+ pan.maximumNumberOfTouches=3;
+ [_display addGestureRecognizer:tap];[_display addGestureRecognizer:hold];[_display addGestureRecognizer:pan];
+ [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(suspended:) name:UIApplicationWillResignActiveNotification object:nil];
+ [self makeOverlay];
+ [self applyTheme];
+ [self search];
+ [NSTimer scheduledTimerWithTimeInterval:.1 target:self selector:@selector(poll) userInfo:nil repeats:YES];
+}
+-(BOOL)prefersStatusBarHidden{return YES;}
+-(void)viewDidLayoutSubviews{
+ [super viewDidLayoutSubviews];CGSize s=self.view.bounds.size;CGFloat z=MIN(s.width/1024,s.height/768);
+ _board.transform=CGAffineTransformMakeScale(z,z);_board.center=CGPointMake(s.width/2,s.height/2);
+}
+-(void)clear{
+ [self cancelTouch];_touchOK=NO;_targetDisplay=nil;_targetGeneration=nil;_lastReceipt=0;
+ _carrySeq=0;_passiveSwitch=_switching=_landOnFrame=_primary=NO;_layout=nil;[self stopPlayer];_cursorCapable=NO;_fastPointer=NO;_supportsMotion=NO;self.connected=NO;_screenNote=nil;[_switcher setTitle:@"扩展屏  ↗" forState:UIControlStateNormal];_ready=NO;_viewing=NO;[self closeDrawer];_display.hidden=YES;_display.image=nil;
+ for(UIView *v in _tiles)[v removeFromSuperview];[_tiles removeAllObjects];
+ _empty.hidden=NO;_cpu.text=_mem.text=_network.text=_disk.text=@"—";_a.values=nil;_b.values=nil;[_a setNeedsDisplay];[_b setNeedsDisplay];
+ UIApplication.sharedApplication.idleTimerDisabled=NO;
+}
+-(void)search{
+ [self clear];[_link invalidateBrowser];_link=[Link new];
+ _status.text=@"正在搜索附近的 Mac…";_notice.text=@"打开 Mac 端应用，并允许两端访问本地网络";
+ __weak Deck *weak=self;__weak Link *source=_link;
+ _link.status=^(NSString *s,BOOL on){
+ if(weak.link!=source)return;
+ weak.status.text=s;
+ if(!on){[weak clear];weak.notice.text=@"请在 Mac 上确认，未连接时可点「重新搜索」";return;}
+ weak.status.text=@"●  已连接  ·  Mac";weak.connected=YES;weak.notice.text=@"点击图标在 Mac 上打开应用";UIApplication.sharedApplication.idleTimerDisabled=YES;
+ };
+ _link.message=^(NSDictionary *d){if(weak.link==source)[weak receive:d];};
+ _link.frame=^(NSData *data){if(weak.link==source&&weak.viewing){[weak receiveFrame:data];}};
+ [_link start:@"MacDeck · iPad" host:NO];
+}
+-(void)stopPlayer{
+ if(_player&&_connected&&!_carrySeq)[_link send:@{@"motionStop":@YES}];
+ [_player.layer flushAndRemoveImage];[_player.layer removeFromSuperlayer];_player=nil;
+ _requested=0;_gotVideo=NO;_incoming=nil;_retryAt=0;
+}
+-(void)beginVideo{
+ _player=[Player new];_player.layer.frame=_display.bounds;_player.layer.hidden=YES;
+ [_display.layer addSublayer:_player.layer];
+ _retryAt=0;_pingAt=_opened=NSProcessInfo.processInfo.systemUptime;
+ [_link send:@{@"motionStart":@YES,@"followDrag":@YES,@"parts":@YES}];
+}
+-(void)fallback{
+ if(!_player)return;
+ [self stopPlayer];_opened=NSProcessInfo.processInfo.systemUptime;
+ _retryAt=_opened+MIN(20,3+4*_retries);_retries++;
+}
+-(void)receiveStillPart:(NSData*)data{
+ if(!_player||data.length<=13||data.length>8205)return;
+ uint32_t fields[3];memcpy(fields,((const uint8_t*)data.bytes)+1,sizeof(fields));
+ uint32_t seq=ntohl(fields[0]),pos=ntohl(fields[1]),total=ntohl(fields[2]);
+ if(!total||total>3000000||pos+data.length-13>total)return;
+ if(pos==0){_incoming=[NSMutableData dataWithCapacity:total];_stillSerial=seq;}
+ if(!_incoming||seq!=_stillSerial||pos!=_incoming.length)return;
+ [_incoming appendBytes:((const uint8_t*)data.bytes)+13 length:data.length-13];
+ [_link send:@{@"stillAck":@(seq),@"offset":@(_incoming.length)}];
+ if(_incoming.length==total){
+  UIImage *still=[UIImage imageWithData:_incoming];_incoming=nil;
+  if(still){_display.image=still;_player.layer.hidden=YES;[self landCursor];}
+ }
+}
+-(CGRect)viewport{return deckViewport(_display.bounds,_layout);}
+-(void)swapScreen{[self switchToOther:CGPointMake(.5,.5)];}
+-(void)switchToOther:(CGPoint)landing{
+ if(!_viewing||!_ready||_switching||_layout.count!=8)return;
+ _passiveSwitch=NO;
+ if(_dragging&&_supportsCarry){
+  _carrySeq=++_inputSeq;
+  // Land inside the destination so a release during capture still moves the window.
+  CGRect a=deckScreen(_layout,0),b=deckScreen(_layout,4);
+  if(CGRectGetMinX(b)>=CGRectGetMaxX(a))landing.x=.22;
+  else if(CGRectGetMaxX(b)<=CGRectGetMinX(a))landing.x=.78;
+  else landing.y=CGRectGetMidY(b)>CGRectGetMidY(a)?.22:.78;
+ }else [self cancelTouch];
+ [self stopPlayer];_display.image=nil;
+ _landing=landing;_switching=YES;_oldToken=_targetGeneration;_landOnFrame=NO;
+ _opened=NSProcessInfo.processInfo.systemUptime;
+ [self closeDrawer];_arrow.hidden=YES;
+ [_link send:@{@"showMain":@(!_primary),@"carry":@(_carrySeq),@"x":@(landing.x),@"y":@(landing.y),@"display":_targetDisplay,@"generation":_targetGeneration}];
+}
+-(void)landCursor{
+ if(!_landOnFrame)return;
+ _landOnFrame=NO;[self layoutScreenTab];[self refreshCursor];
+ if(_passiveSwitch){_passiveSwitch=NO;return;}
+ if(_carrySeq){
+  _carrySeq=0;
+  if(_dragging){_relativeDrag=YES;[self sendTouch:@"drag" point:_padCursor delta:CGPointZero];}
+  return;
+ }
+ if([self canTouch])[self sendTouch:@"settle" point:_padCursor delta:CGPointZero];
+}
+-(void)receiveFrame:(NSData*)data{
+ if(_switching||!data.length)return;
+ if(((const uint8_t*)data.bytes)[0]=='S'){[self receiveStillPart:data];return;}
+ if(((const uint8_t*)data.bytes)[0]=='V'){
+  _incoming=nil;
+  if(!_player)return;
+  if(![_player play:data]){[self fallback];return;}
+  _player.layer.hidden=NO;_gotVideo=YES;_retries=0;[self landCursor];
+  [_link send:@{@"ack":@1}];return;
+ }
+ UIImage *still=[UIImage imageWithData:data];
+ if(still){_display.image=still;_player.layer.hidden=YES;[self landCursor];}
+ _requested=0;
+}
+-(void)receive:(NSDictionary*)d{
+ if(d[@"followed"]&&_viewing&&!_switching){
+  [self cancelTouch];_passiveSwitch=YES;_switching=YES;_oldToken=_targetGeneration;
+  _landing=CGPointMake([d[@"x"] doubleValue],[d[@"y"] doubleValue]);
+  _opened=NSProcessInfo.processInfo.systemUptime;[self stopPlayer];_display.image=nil;
+ }
+ if(d[@"fallback"]&&_player)[self fallback];
+ NSDictionary *m=d[@"m"];
+ if([m isKindOfClass:NSDictionary.class]){
+ _supportsCarry=[d[@"dragSwitch"] boolValue];
+ if((!_carrySeq&&(![_targetDisplay isEqual:d[@"display"]]||![_targetGeneration isEqual:d[@"generation"]]))||![d[@"touchOK"] boolValue])[self cancelTouch];
+ BOOL changed=![_targetGeneration isEqual:d[@"generation"]];
+ if(changed)_hideRemote=NO;
+ _layout=[d[@"layout"] isKindOfClass:NSArray.class]?d[@"layout"]:nil;
+ _primary=[d[@"primary"] boolValue];
+ _swapButton.enabled=_layout.count==8;
+ _sourceLabel.text=_primary?@"Mac 主屏":@"iPad 副屏";
+ _targetDisplay=d[@"display"];_targetGeneration=d[@"generation"];
+ _cursorCapable=[d[@"cursorLayer"] boolValue];
+ _fastPointer=[d[@"fastPointer"] boolValue];_touchOK=[d[@"touchOK"] boolValue];_hostLocked=[d[@"touchLocked"] boolValue];
+ [self updateHint];[self refreshCursor];
+ double cpu=[m[@"cpu"] doubleValue],gb=[m[@"mem"] doubleValue],total=[m[@"total"] doubleValue];
+ _cpu.text=[NSString stringWithFormat:@"%.1f%%",cpu];_mem.text=[NSString stringWithFormat:@"%.1f / %.0f GB",gb,total];
+ [_a add:cpu];[_b add:gb*100/MAX(1,total)];
+ _network.text=[NSString stringWithFormat:@"↓  %@      ↑  %@",speedText([m[@"down"] doubleValue]),speedText([m[@"up"] doubleValue])];
+ _disk.text=[NSString stringWithFormat:@"%.1f GB",[m[@"free"] doubleValue]];
+ double now=NSProcessInfo.processInfo.systemUptime;
+ if(!_lastReceipt||now-_lastReceipt>1.5){_lastReceipt=now;[_link send:@{@"receivedMetrics":@YES}];}
+ _supportsMotion=[d[@"motion"] boolValue];_ready=[d[@"screen"] boolValue];
+ if([d[@"screenNote"] isKindOfClass:NSString.class])_screenNote=d[@"screenNote"];
+ [_switcher setTitle:_ready?@"进入副屏  ↗":([d[@"starting"] boolValue]?@"准备中…":@"扩展屏  ↗") forState:UIControlStateNormal];
+ if(_viewing&&[d[@"changing"] boolValue]){
+  if(!_switching){_oldToken=nil;_landing=CGPointMake(.5,.5);_switching=YES;_opened=now;[self stopPlayer];_display.image=nil;}
+ }else if(_viewing&&_ready&&(_switching||changed)){
+  if(_switching&&[_oldToken isEqual:_targetGeneration]&&now-_opened<2)return;
+  CGPoint dest=_switching?_landing:CGPointMake(.5,.5);
+  [self stopPlayer];_display.image=nil;_switching=NO;_landOnFrame=YES;
+  CGRect v=[self viewport];_padCursor=CGPointMake(v.origin.x+v.size.width*dest.x,v.origin.y+v.size.height*dest.y);
+  [self refreshCursor];[self beginVideo];
+ }else if(!_ready&&_viewing){[self toggle];_notice.text=_screenNote?:@"副屏已关闭";}
+ [self layoutScreenTab];
+ }
+ if(d[@"wait"])_requested=0;
+ if([d[@"result"] isKindOfClass:NSString.class])_notice.text=d[@"result"];
+ if([d[@"apps"] isKindOfClass:NSArray.class]){
+ for(UIView *v in _tiles)[v removeFromSuperview];[_tiles removeAllObjects];
+ _empty.hidden=[d[@"apps"] count]>0;
+ for(NSDictionary *item in d[@"apps"]){
+ NSUInteger i=_tiles.count;if(i>=10)break;
+ UIButton *b=[self button:@"" rect:CGRectMake(36+(i%5)*193,496+(i/5)*124,180,111) action:@selector(launch:)];
+ [_board insertSubview:b belowSubview:_display];b.tag=i;b.backgroundColor=color(0x152337);b.accessibilityLabel=item[@"name"];
+ UIImageView *icon=[[UIImageView alloc]initWithFrame:CGRectMake(60,8,60,60)];icon.image=[UIImage imageWithData:[[NSData alloc]initWithBase64EncodedString:item[@"icon"] options:0]];[b addSubview:icon];
+ UILabel *l=[self text:item[@"name"] rect:CGRectMake(8,72,164,27) size:16 tint:0xe0eaff];l.textAlignment=NSTextAlignmentCenter;[b addSubview:l];[_tiles addObject:b];[self styleButton:b];
+ }
+ [self layoutTiles];
+ }
+ }
+-(void)launch:(UIButton*)button{if(_connected){[_link send:@{@"launch":@(button.tag)}];if(_viewing)[self closeDrawer];}}
+-(void)poll{
+ double t=NSProcessInfo.processInfo.systemUptime;
+ if(_switching){if(t-_opened>10)[self toggle];return;}
+ if(_dragging&&!_carrySeq&&t-_lastGesture>.45)[self sendTouch:@"drag" point:_lastTouch delta:CGPointZero];
+ if(_viewing&&_ready&&_supportsMotion&&!_player&&_retryAt&&t>=_retryAt){[self beginVideo];return;}
+ if(_viewing&&_player){
+  if((!_gotVideo&&t-_opened>5)||_player.layer.status==AVQueuedSampleBufferRenderingStatusFailed){[self fallback];return;}
+  if(t-_pingAt>.5){_pingAt=t;[_link send:@{@"motionPing":@YES}];}
+  return;
+ }
+ if(_viewing&&!_display.image&&t-_opened>7){[self toggle];_notice.text=@"未收到画面，请检查 Mac 录屏权限和网络后重试";return;}
+ if(_viewing&&t-_requested>1){_requested=t;[_link send:@{@"frame":@1}];}
+}
+-(void)updateHint{
+ _touchHint.text=_hostLocked?@"Mac 已锁定触控":(!_touchOK?@"请在 Mac 点「触控授权」":(_inputMode.selectedSegmentIndex==2?@"仅查看画面":(_inputMode.selectedSegmentIndex==1?@"长按拖动 · 双指轻点右键":@"长按右键 · 双指滚动")));
+}
+-(void)paintCursor{
+ [UIView performWithoutAnimation:^{
+  self.arrow.center=CGPointMake(self.padCursor.x+11,self.padCursor.y+14);
+  self.arrow.hidden=self.switching||self.landOnFrame||!self.localCursor||!self.drawer.hidden||!self.viewing;
+ }];
+}
+-(void)refreshCursor{
+ // Both input modes omit the recorded arrow. Only the trackpad draws its own.
+ BOOL hide=_viewing&&_connected&&_cursorCapable&&_touchOK&&_inputMode.selectedSegmentIndex!=2;
+ _localCursor=hide&&_inputMode.selectedSegmentIndex==1;
+ if(_hideRemote!=hide){
+  _hideRemote=hide;
+  if(_connected&&_targetDisplay&&_targetGeneration)
+   [_link send:@{@"localCursor":@(hide),@"display":_targetDisplay,@"generation":_targetGeneration}];
+ }
+ [self paintCursor];
+}
+-(void)advanceCursor:(CGPoint)delta final:(BOOL)final{
+ // Local feedback runs for every pan update, even if no packet is due.
+ CGPoint next=CGPointMake(_padCursor.x+delta.x*1.35,_padCursor.y+delta.y*1.35),landing;
+ if(deckCross(_layout,[self viewport],next,&landing)){[self switchToOther:landing];return;}
+ _padCursor=[self bounded:next];
+ [self paintCursor];
+ double t=NSProcessInfo.processInfo.systemUptime;
+ if(!final&&t-_lastMoveSent<.024)return;
+ _lastMoveSent=t;
+ [self sendTouch:final?@"settle":@"move" point:_padCursor delta:CGPointZero];
+}
+-(void)modeChanged{
+ [self cancelTouch];
+ [NSUserDefaults.standardUserDefaults setInteger:_inputMode.selectedSegmentIndex forKey:@"inputMode17"];
+ [self updateHint];[self refreshCursor];
+}
+-(void)suspended:(NSNotification*)note{[self cancelTouch];}
+-(void)cancelTouch{
+ _relativeDrag=NO;
+ if(_carrySeq){[_link send:@{@"dropCarry":@(_carrySeq)}];_carrySeq=0;_passiveSwitch=YES;}
+ else if(_dragging&&_targetDisplay&&_targetGeneration)[_link send:@{@"touch":@"cancel",@"seq":@(++_inputSeq),@"display":_targetDisplay,@"generation":_targetGeneration}];
+ _dragging=NO;_panKind=0;_threeSent=NO;_scrollVelocity=CGPointZero;_finger.hidden=YES;
+}
+-(BOOL)canTouch{
+ return !_switching&&_viewing&&_drawer.hidden&&_connected&&_ready&&(_gotVideo||_display.image)&&_touchOK&&_targetDisplay.unsignedIntValue&&_targetGeneration&&_inputMode.selectedSegmentIndex!=2;
+}
+-(CGPoint)bounded:(CGPoint)p{
+ CGRect v=[self viewport];
+ return CGPointMake(MAX(v.origin.x,MIN(CGRectGetMaxX(v),p.x)),MAX(v.origin.y,MIN(CGRectGetMaxY(v),p.y)));
+}
+-(void)sendTouch:(NSString*)op point:(CGPoint)p delta:(CGPoint)delta{
+ if(![self canTouch])return;
+ CGRect v=[self viewport];
+ if(_inputMode.selectedSegmentIndex==0&&!CGPointEqualToPoint(p,[self bounded:p])&&![op isEqual:@"drag"]&&![op isEqual:@"up"])return;
+ p=[self bounded:p];_lastTouch=p;_lastGesture=NSProcessInfo.processInfo.systemUptime;
+ BOOL final=[op isEqual:@"settle"];
+ if(final)op=@"move";
+ CGFloat limit=[op isEqual:@"coast"]?2400:240;
+ NSDictionary *event=@{@"seq":@(++_inputSeq),@"touch":op,@"display":_targetDisplay,@"generation":_targetGeneration,
+ @"x":@((p.x-v.origin.x)/v.size.width),@"y":@((p.y-v.origin.y)/v.size.height),
+ @"dx":@(round(MIN(limit,MAX(-limit,delta.x)))),@"dy":@(round(MIN(limit,MAX(-limit,delta.y))))};
+ if(!final&&_fastPointer&&([op isEqual:@"move"]||[op isEqual:@"drag"]))[_link sendPosition:event];
+ else [_link send:event];
+ if(_localCursor&&![op isEqual:@"tap"]&&![op isEqual:@"right"]){
+  if(_dragging){_finger.center=p;_finger.hidden=NO;}
+  else _finger.hidden=YES;
+  return;
+ }
+ _finger.center=p;_finger.hidden=NO;
+ double gesture=_lastGesture;
+ __weak Deck *weak=self;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+  if(weak.lastGesture==gesture&&!weak.dragging)weak.finger.hidden=YES;
+ });
+}
+-(void)screenTap:(UITapGestureRecognizer*)g{
+ if(!_drawer.hidden){[self closeDrawer];return;}
+ if(_inputMode.selectedSegmentIndex==2)return;
+ if(!_touchOK){[self openDrawer];return;}
+ CGPoint p=_inputMode.selectedSegmentIndex==1?_padCursor:[g locationInView:_display];
+ [self sendTouch:@"tap" point:p delta:CGPointZero];
+}
+-(void)twoTap:(UITapGestureRecognizer*)g{
+ if(![self canTouch]||_dragging)return;
+ CGPoint p=_inputMode.selectedSegmentIndex==1?_padCursor:[g locationInView:_display];
+ [self sendTouch:@"right" point:p delta:CGPointZero];
+}
+-(BOOL)dragInTransit:(UIGestureRecognizer*)g{
+ if(!_carrySeq)return NO;
+ if(g.state==UIGestureRecognizerStateEnded||g.state==UIGestureRecognizerStateCancelled||g.state==UIGestureRecognizerStateFailed||g.numberOfTouches!=1)[self cancelTouch];
+ else _holdPoint=[g locationInView:_display];
+ return YES;
+}
+-(void)hold:(UILongPressGestureRecognizer*)g{
+ if([self dragInTransit:g])return;
+ if(![self canTouch]||g.state==UIGestureRecognizerStateCancelled||g.state==UIGestureRecognizerStateFailed){[self cancelTouch];return;}
+ CGPoint p=[g locationInView:_display];
+ if(_inputMode.selectedSegmentIndex!=1){
+  if(g.state==UIGestureRecognizerStateBegan)[self sendTouch:@"right" point:p delta:CGPointZero];
+  return;
+ }
+ if(g.state==UIGestureRecognizerStateBegan){
+  _holdPoint=p;_dragging=YES;_panKind=0;
+  [self sendTouch:@"down" point:_padCursor delta:CGPointZero];return;
+ }
+ if(!_dragging)return;
+ BOOL end=g.state==UIGestureRecognizerStateEnded;
+ if(!end&&g.numberOfTouches!=1){[self cancelTouch];return;}
+ if(g.numberOfTouches==1){
+  CGPoint next=CGPointMake(_padCursor.x+(p.x-_holdPoint.x)*1.35,_padCursor.y+(p.y-_holdPoint.y)*1.35),landing;
+  if(!end&&_supportsCarry&&deckCross(_layout,[self viewport],next,&landing)){
+   _holdPoint=p;[self switchToOther:landing];return;
+  }
+  _padCursor=[self bounded:next];
+  _holdPoint=p;[self paintCursor];
+ }
+ if(end){_dragging=NO;[self sendTouch:@"up" point:_padCursor delta:CGPointZero];}
+ else if(NSProcessInfo.processInfo.systemUptime-_lastGesture>=.016)[self sendTouch:@"drag" point:_padCursor delta:CGPointZero];
+}
+-(void)threeFinger:(CGPoint)delta{
+ if(_threeSent)return;
+ _threeDelta=CGPointMake(_threeDelta.x+delta.x,_threeDelta.y+delta.y);
+ CGFloat x=fabs(_threeDelta.x),y=fabs(_threeDelta.y);
+ if(MAX(x,y)<46||MAX(x,y)<1.25*MIN(x,y))return;
+ _threeSent=YES;
+ NSString *op=x>y?(_threeDelta.x<0?@"nextSpace":@"previousSpace"):(_threeDelta.y<0?@"overview":@"appWindows");
+ [self sendTouch:op point:_padCursor delta:CGPointZero];
+}
+-(void)pan:(UIPanGestureRecognizer*)g{
+ if([self dragInTransit:g]){[g setTranslation:CGPointZero inView:_display];return;}
+ if(_switching||_landOnFrame){[g setTranslation:CGPointZero inView:_display];return;}
+ if(![self canTouch]||g.state==UIGestureRecognizerStateCancelled||g.state==UIGestureRecognizerStateFailed){[self cancelTouch];return;}
+ BOOL track=_inputMode.selectedSegmentIndex==1;
+ CGPoint p=[g locationInView:_display],delta=[g translationInView:_display];
+ NSInteger fingers=g.numberOfTouches;
+ if(g.state==UIGestureRecognizerStateBegan){
+  _panKind=fingers;_threeSent=NO;_threeDelta=CGPointZero;_scrollVelocity=CGPointZero;
+  if(_panKind==1&&!track){
+   if(!CGRectContainsPoint([self viewport],CGPointMake(p.x-delta.x,p.y-delta.y))){_panKind=0;return;}
+   _relativeDrag=NO;_dragging=YES;[self sendTouch:@"down" point:CGPointMake(p.x-delta.x,p.y-delta.y) delta:CGPointZero];
+  }
+ }
+ if(!track&&_dragging&&_panKind==1&&fingers<=1){
+  CGPoint contact=p;
+  if(_relativeDrag){
+   CGPoint finger=p;
+   p=fingers?CGPointMake(_padCursor.x+(p.x-_holdPoint.x),_padCursor.y+(p.y-_holdPoint.y)):_padCursor;
+   _holdPoint=finger;_padCursor=[self bounded:p];
+  }
+  CGPoint landing,edge=p;
+  CGRect v=[self viewport];
+  if(p.x<=v.origin.x+4&&delta.x<0)edge.x=v.origin.x-1;
+  if(p.x>=CGRectGetMaxX(v)-4&&delta.x>0)edge.x=CGRectGetMaxX(v)+1;
+  if(p.y<=v.origin.y+4&&delta.y<0)edge.y=v.origin.y-1;
+  if(p.y>=CGRectGetMaxY(v)-4&&delta.y>0)edge.y=CGRectGetMaxY(v)+1;
+  if(deckCross(_layout,v,edge,&landing)){
+   _holdPoint=contact;[self switchToOther:landing];
+   if(g.state==UIGestureRecognizerStateEnded)[self cancelTouch];return;
+  }
+ }
+ if(g.state==UIGestureRecognizerStateEnded){
+  if(_dragging){_dragging=NO;[self sendTouch:@"up" point:p delta:CGPointZero];}
+  if(track&&_panKind==1)[self advanceCursor:delta final:YES];
+  if(track&&_panKind==3)[self threeFinger:delta];
+  if(_panKind==2&&NSProcessInfo.processInfo.systemUptime-_lastScroll<.09&&hypot(_scrollVelocity.x,_scrollVelocity.y)>170)
+   [self sendTouch:@"coast" point:track?_padCursor:_lastTouch delta:_scrollVelocity];
+  _panKind=0;return;
+ }
+ if(!_panKind)return;
+ // When fingers lift one at a time, never turn a swipe into a click or pointer move.
+ if(fingers<_panKind)return;
+ if(fingers>_panKind){
+  if(_dragging){[self cancelTouch];return;}
+  _panKind=fingers;_scrollVelocity=CGPointZero;
+  [g setTranslation:CGPointZero inView:_display];return;
+ }
+ if(_panKind==3){
+  if(track)[self threeFinger:delta];
+  [g setTranslation:CGPointZero inView:_display];return;
+ }
+ if(track&&_panKind==1){
+  [g setTranslation:CGPointZero inView:_display];[self advanceCursor:delta final:NO];return;
+ }
+ if(g.state==UIGestureRecognizerStateChanged&&NSProcessInfo.processInfo.systemUptime-_lastGesture<.016)return;
+ [g setTranslation:CGPointZero inView:_display];
+ if(_panKind==2){
+  _scrollVelocity=[g velocityInView:_display];_lastScroll=NSProcessInfo.processInfo.systemUptime;
+  [self sendTouch:@"scroll" point:track?_padCursor:p delta:delta];
+ }else [self sendTouch:@"drag" point:p delta:CGPointZero];
+}
+
+-(void)back:(UITapGestureRecognizer*)g{if(_viewing&&!_drawer.hidden)[self closeDrawer];}
+-(void)toggle{
+ if(!_viewing&&!_ready){
+ NSString *msg=!_connected?@"请先连接 Mac":(!_screenNote.length||[_screenNote isEqual:@"扩展屏已关闭"]?@"请在 MacDeck 窗口点「开启扩展屏」。画面就绪后点「进入副屏」，点浮动按钮可打开快捷栏或返回监控。":[@"Mac 端提示 · " stringByAppendingString:_screenNote]);
+ _notice.text=msg;
+ UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"扩展屏" message:msg preferredStyle:UIAlertControllerStyleAlert];
+ if(@available(iOS 13.0,*))alert.overrideUserInterfaceStyle=lightMode?UIUserInterfaceStyleLight:UIUserInterfaceStyleDark;
+ [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+ [self presentViewController:alert animated:YES completion:nil];return;
+ }
+ [self cancelTouch];_opened=NSProcessInfo.processInfo.systemUptime;
+ [self stopPlayer];
+ if(_viewing&&(_primary||_switching))[_link send:@{@"showMain":@NO}];
+ if(_primary||_switching)_padCursor=CGPointMake(512,384);
+ _passiveSwitch=_switching=_landOnFrame=NO;
+ _viewing=!_viewing;[self closeDrawer];_display.hidden=!_viewing;_display.image=nil;_requested=0;
+ if(_viewing&&_supportsMotion){_retries=0;[self beginVideo];}
+}
+@end
+static UIWindow *show(UIWindow *w){w.rootViewController=[Deck new];[w makeKeyAndVisible];return w;}
+@interface Scene:UIResponder<UIWindowSceneDelegate>
+@property(nonatomic,strong) UIWindow *window;
+@end
+@implementation Scene
+-(void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)sess options:(UISceneConnectionOptions*)opt API_AVAILABLE(ios(13.0)){
+ self.window=show([[UIWindow alloc]initWithWindowScene:(UIWindowScene*)scene]);
+}
+@end
+@interface App:UIResponder<UIApplicationDelegate>
+@property(nonatomic,strong) UIWindow *window;
+@end
+@implementation App
+-(BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)options{
+ if(@available(iOS 13.0,*)){}else self.window=show([[UIWindow alloc]initWithFrame:UIScreen.mainScreen.bounds]);
+ return YES;
+}
+@end
+int main(int argc,char **argv){@autoreleasepool{return UIApplicationMain(argc,argv,nil,@"App");}}
