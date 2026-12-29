@@ -7,6 +7,7 @@
 #import "Motion.h"
 #import "DeckStyle.h"
 #import "DeckPointer.h"
+#import "DeckTyping.h"
 
 @interface History:NSView
 @property NSMutableArray *values;
@@ -84,6 +85,12 @@ static NSDictionary *metrics(void){
 @property NSData *stillParts;
 @property BOOL askedForTouch;
 @property DeckPointer *pointer;
+@property dispatch_queue_t typingQueue;
+@property NSUInteger focusEpoch;
+@property NSNumber *typingToken;
+@property pid_t typingPID;
+@property id typingField;
+@property CGWindowID typingWindow;
 @property DeckButton *touchAccess;
 @property double connectedAt,lastReceipt;
 @property NSButton *permission;
@@ -125,7 +132,7 @@ static NSDictionary *metrics(void){
  if(app.processIdentifier!=NSProcessInfo.processInfo.processIdentifier && app.processIdentifier<NSProcessInfo.processInfo.processIdentifier){[app activateWithOptions:NSApplicationActivateIgnoringOtherApps];[NSApp terminate:nil];return;}
  }
  _window=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,600,616) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
- _window.title=@"MacDeck  1.9.1";_window.titleVisibility=NSWindowTitleHidden;_window.titlebarAppearsTransparent=YES;
+ _window.title=@"MacDeck  1.10.2";_window.titleVisibility=NSWindowTitleHidden;_window.titlebarAppearsTransparent=YES;
  [_window center];[_window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
  NSImageView *mark=[[NSImageView alloc]initWithFrame:NSMakeRect(24,558,42,42)];
  mark.image=NSApp.applicationIconImage;mark.imageScaling=NSImageScaleProportionallyUpOrDown;
@@ -178,7 +185,7 @@ static NSDictionary *metrics(void){
  for(NSString *path in @[@"/System/Library/CoreServices/Finder.app",@"/System/Applications/Utilities/Terminal.app",@"/Applications/Visual Studio Code.app",@"/Applications/Google Chrome.app",@"/Applications/WeChat.app",@"/Applications/ChatGPT.app",@"/Applications/Xcode.app",@"/System/Applications/Utilities/Activity Monitor.app",@"/Applications/Termius.app",@"/Applications/Obsidian.app"]){
  if([NSFileManager.defaultManager fileExistsAtPath:path])[_apps addObject:[NSURL fileURLWithPath:path]];
  }
- _screen=[Screen new];_link=[Link new];__weak Host *weak=self;
+ _typingQueue=dispatch_queue_create("deck.focus",DISPATCH_QUEUE_SERIAL);_screen=[Screen new];_link=[Link new];__weak Host *weak=self;
  _screen.note=^(NSString *s){if(!weak.screen.monitor)[weak.pointer reset];weak.detail.stringValue=s;if(weak.screen.jpeg&&weak.online)[weak tick];weak.toggle.title=weak.screen.monitor?@"关闭扩展屏":@"开启扩展屏";};
  _denyPair=[self button:@"拒绝" frame:NSMakeRect(342,484,84,38) action:@selector(denyRequest) primary:NO];
  _allowPair=[self button:@"允许连接" frame:NSMakeRect(436,484,122,38) action:@selector(allowRequest) primary:YES];
@@ -190,7 +197,7 @@ static NSDictionary *metrics(void){
   [h denyRequest];
   h.decision=decision;
   void (^activeDecision)(BOOL)=h.decision;
-  h.stats.stringValue=@"允许查看和操作主屏、副屏及启动应用";h.allowPair.hidden=h.denyPair.hidden=NO;
+  h.stats.stringValue=@"允许共享屏幕、触控、键盘输入和启动应用";h.allowPair.hidden=h.denyPair.hidden=NO;
   h.state.stringValue=[NSString stringWithFormat:@"核对 iPad 配对码    %@",code];
   NSWindow *w=h.window;
   if(w.miniaturized)[w deminiaturize:nil];
@@ -209,7 +216,7 @@ static NSDictionary *metrics(void){
    [weak finishPair:NO message:@"配对超时 · 请在 iPad 点「重新搜索」"];
   }];
  };
- _link.status=^(NSString *s,BOOL on){[weak.screen useLocalCursor:NO];weak.online=on;weak.quality=0;weak.adaptive=(DeckQuality){0};weak.moveSeq=0;weak.segmented=NO;weak.confirmed=NO;weak.connectedAt=NSProcessInfo.processInfo.systemUptime;if(!weak.decision){weak.state.stringValue=on?@"●  已连接  ·  iPad":s;weak.stats.stringValue=on?@"正在同步监控数据…":@"请在 iPad 上点「重新搜索」以连接。";}if(on){[weak tick];[weak sendApps];}else [weak stop];};
+ _link.status=^(NSString *s,BOOL on){[weak endTyping];[weak.screen useLocalCursor:NO];weak.online=on;weak.quality=0;weak.adaptive=(DeckQuality){0};weak.moveSeq=0;weak.segmented=NO;weak.confirmed=NO;weak.connectedAt=NSProcessInfo.processInfo.systemUptime;if(!weak.decision){weak.state.stringValue=on?@"●  已连接  ·  iPad":s;weak.stats.stringValue=on?@"正在同步监控数据…":@"请在 iPad 上点「重新搜索」以连接。";}if(on){[weak tick];[weak sendApps];}else [weak stop];};
  _link.message=^(NSDictionary *d){[weak receive:d];};
  [_link start:@"MacDeck · Mac" host:YES];
  [self tick];[NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tick) userInfo:nil repeats:YES];
@@ -264,7 +271,7 @@ static NSDictionary *metrics(void){
    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
   }
  }else{
-  _touchLocked=!_touchLocked;
+  [self endTyping];_touchLocked=!_touchLocked;
   [NSUserDefaults.standardUserDefaults setBool:_touchLocked forKey:@"touchLocked"];
   [_pointer reset];
  }
@@ -422,13 +429,91 @@ static NSDictionary *metrics(void){
   }else if(_stillRequested!=seq){_stillRequested=seq;[_screen requestStill];}
  }
 }
+-(void)endTyping{
+ _focusEpoch++;_typingPID=0;_typingWindow=0;_typingField=nil;_typingToken=nil;
+}
+-(BOOL)inputAllowed:(NSDictionary*)d{
+ return _online&&_confirmed&&_link.session.connectedPeers.count&&_screen.jpeg.length&&
+  NSProcessInfo.processInfo.systemUptime-_lastReceipt<7&&[self touchAllowed]&&[self validDisplay]&&
+  [d[@"display"] isEqual:@(_screen.sourceID)]&&[d[@"generation"] isEqual:@(_screen.generation)];
+}
+-(void)probeKeyboard:(NSDictionary*)d point:(CGPoint)point manual:(BOOL)manual{
+ [self endTyping];
+ NSNumber *token=d[@"seq"];
+ if(!deckNumber(token,1,UINT32_MAX)||!_typingQueue)return;
+ NSUInteger epoch=_focusEpoch;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(manual?0:110)*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+  if(epoch!=self.focusEpoch||![self inputAllowed:d])return;
+  NSRunningApplication *front=NSWorkspace.sharedWorkspace.frontmostApplication;
+  pid_t pid=front.processIdentifier;
+  if(pid<=0)return;
+  BOOL weChat=!manual&&[front.bundleIdentifier isEqual:@"com.tencent.xinWeChat"];
+  NSCursor *cursor=weChat?NSCursor.currentSystemCursor:nil;
+  BOOL iBeam=cursor&&([cursor isEqual:NSCursor.IBeamCursor]||
+   [cursor.image.TIFFRepresentation isEqual:NSCursor.IBeamCursor.image.TIFFRepresentation]);
+  dispatch_async(self.typingQueue,^{
+   id field=deckFocus(pid);
+   BOOL show=deckEditable(field,point,manual);
+   CGWindowID window=0;
+   if(weChat&&!show&&deckDrawnContainer(field)){
+    CGRect frame=CGRectZero;
+    window=deckFrontWindow(pid,&frame);
+    show=window&&deckComposerPoint(frame,point,iBeam);
+   }
+   mainAsync(^{
+    if(epoch!=self.focusEpoch||![self inputAllowed:d])return;
+    BOOL accepted=show&&pid==NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if(accepted){self.typingPID=pid;self.typingWindow=window;self.typingField=field;self.typingToken=token;}
+    [self.link send:@{@"keyboard":@(accepted),@"token":token,@"display":d[@"display"],@"generation":d[@"generation"]}];
+   });
+  });
+ });
+}
+-(void)typePacket:(NSDictionary*)d{
+ if(![self inputAllowed:d]||!_typingToken||![_typingToken isEqual:d[@"token"]])return;
+ NSString *text=d[@"insert"],*key=d[@"key"];
+ if(key?![key isKindOfClass:NSString.class]||key.length>12||text!=nil:
+    ![text isKindOfClass:NSString.class]||!text.length||text.length>512)return;
+ pid_t pid=_typingPID;CGWindowID window=_typingWindow;id target=_typingField;NSUInteger epoch=_focusEpoch;
+ dispatch_async(_typingQueue,^{
+  id current=deckFocus(pid);
+  BOOL match=(!target&&!current)||(target&&current&&CFEqual((__bridge CFTypeRef)target,(__bridge CFTypeRef)current));
+  if(match&&window){
+   CGRect frame;
+   match=deckFrontWindow(pid,&frame)==window;
+  }
+  if(match&&current&&[deckAX((__bridge AXUIElementRef)current,kAXSubroleAttribute) isEqual:@"AXSecureTextField"])match=NO;
+  mainAsync(^{
+   if(epoch!=self.focusEpoch||![self inputAllowed:d])return;
+   if(!match||pid!=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier){
+    [self.link send:@{@"keyboard":@NO,@"token":d[@"token"],@"display":d[@"display"],@"generation":d[@"generation"]}];
+    [self endTyping];return;
+   }
+   self.lastInput=NSProcessInfo.processInfo.systemUptime;self.stillParts=nil;
+   deckType(pid,text,key);
+  });
+ });
+}
 -(void)receive:(NSDictionary*)d{
  if(!_online||!_link.session.connectedPeers.count)return;
+ if(d[@"insert"]||d[@"key"]){[self typePacket:d];return;}
+ if(d[@"keyboardRequest"]){
+  if([self inputAllowed:d])[self probeKeyboard:d point:CGPointZero manual:YES];
+  return;
+ }
+ if(d[@"keyboardEnd"]){
+  if([_typingToken isEqual:d[@"keyboardEnd"]]){
+   NSUInteger epoch=_focusEpoch;
+   dispatch_async(_typingQueue,^{mainAsync(^{if(epoch==self.focusEpoch)[self endTyping];});});
+  }
+  return;
+ }
  if(d[@"dropCarry"]){
   if(_carrySeq&&[d[@"dropCarry"] isEqual:@(_carrySeq)]){[_pointer reset];_carrySeq=0;}
   return;
  }
  if(d[@"showMain"]){
+  [self endTyping];
   BOOL main=[d[@"showMain"] isEqual:@YES];
   if(_screen.monitor&&main!=(_screen.primaryID!=0)&&(!main||(_confirmed&&NSProcessInfo.processInfo.systemUptime-_lastReceipt<7&&
       [d[@"display"] isEqual:@(_screen.sourceID)]&&[d[@"generation"] isEqual:@(_screen.generation)]&&[self validDisplay]))){
@@ -479,7 +564,11 @@ static NSDictionary *metrics(void){
   }
   if([self touchAllowed]&&[self validDisplay]&&_screen.jpeg.length&&_confirmed&&NSProcessInfo.processInfo.systemUptime-_lastReceipt<7&&
      [d[@"display"] isEqual:@(_screen.sourceID)]&&[d[@"generation"] isEqual:@(_screen.generation)]){
-   [_pointer handle:d bounds:CGDisplayBounds(_screen.sourceID)];
+   CGRect bounds=CGDisplayBounds(_screen.sourceID);
+   [_pointer handle:d bounds:bounds];
+   if([d[@"touch"] isEqual:@"tap"]&&[d[@"keyboardProbe"] isEqual:@YES]&&deckNumber(d[@"x"],0,1)&&deckNumber(d[@"y"],0,1)){
+    [self probeKeyboard:d point:deckPoint(bounds,[d[@"x"] doubleValue],[d[@"y"] doubleValue]) manual:NO];
+   }
   }else [_pointer reset];
   return;
  }
@@ -539,7 +628,7 @@ static NSDictionary *metrics(void){
   CGRect r=CGDisplayBounds(a),q=CGDisplayBounds(b);
   layout=@[@(r.origin.x),@(r.origin.y),@(r.size.width),@(r.size.height),@(q.origin.x),@(q.origin.y),@(q.size.width),@(q.size.height)];
  }
- [_link send:@{@"layout":layout,@"primary":@(_screen.primaryID!=0),@"changing":@(_screen.changing),@"display":@(_screen.sourceID),@"generation":@(_screen.generation),@"nativeVideo":@YES,@"captureW":@(_screen.captureWidth),@"captureH":@(_screen.captureHeight),@"videoLevel":@(_motion?_currentLevel:0),@"videoW":@(_videoWidth),@"videoH":@(_videoHeight),@"videoRate":@(deckRate(_currentLevel)),@"dragSwitch":@YES,@"cursorLayer":@YES,@"fastPointer":@YES,@"touchOK":@([self touchAllowed]),@"touchLocked":@(_touchLocked),@"m":m,@"screen":@(_screen.jpeg.length>0),@"screenNote":_detail.stringValue,@"starting":@(_screen.monitor!=nil),@"motion":@YES}];
+ [_link send:@{@"layout":layout,@"primary":@(_screen.primaryID!=0),@"changing":@(_screen.changing),@"display":@(_screen.sourceID),@"generation":@(_screen.generation),@"keyboardCapable":@YES,@"nativeVideo":@YES,@"captureW":@(_screen.captureWidth),@"captureH":@(_screen.captureHeight),@"videoLevel":@(_motion?_currentLevel:0),@"videoW":@(_videoWidth),@"videoH":@(_videoHeight),@"videoRate":@(deckRate(_currentLevel)),@"dragSwitch":@YES,@"cursorLayer":@YES,@"fastPointer":@YES,@"touchOK":@([self touchAllowed]),@"touchLocked":@(_touchLocked),@"m":m,@"screen":@(_screen.jpeg.length>0),@"screenNote":_detail.stringValue,@"starting":@(_screen.monitor!=nil),@"motion":@YES}];
 }
 -(void)resolutionChanged{
  [NSUserDefaults.standardUserDefaults setInteger:_resolution.indexOfSelectedItem forKey:@"resolution"];
@@ -562,9 +651,9 @@ static NSDictionary *metrics(void){
   });
  }];
 }
--(void)stop{[_pointer reset];[self stopMotion];_lastFrame=nil;_checking=NO;_toggle.enabled=YES;[_screen stop];_screen.note(@"扩展屏已关闭");}
+-(void)stop{[self endTyping];[_pointer reset];[self stopMotion];_lastFrame=nil;_checking=NO;_toggle.enabled=YES;[_screen stop];_screen.note(@"扩展屏已关闭");}
 -(void)disconnect{[self denyRequest];[self stop];[_link.session disconnect];}
--(void)applicationWillTerminate:(NSNotification*)note{[_pointer reset];}
+-(void)applicationWillTerminate:(NSNotification*)note{[_link.ad stopAdvertisingPeer];[_pointer reset];}
 -(void)quit{[self disconnect];[NSApp terminate:nil];}
 @end
 int main(){@autoreleasepool{NSApplication *a=NSApplication.sharedApplication;Host *host=[Host new];a.delegate=host;[a setActivationPolicy:NSApplicationActivationPolicyRegular];[a run];}return 0;}

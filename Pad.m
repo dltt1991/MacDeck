@@ -78,7 +78,24 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  [[UIColor colorWithWhite:1 alpha:self.highlighted?1:.38] setStroke];[arrow stroke];
 }
 @end
-@interface Deck:UIViewController
+@interface DeckEditor:UITextView
+@property(copy) void (^emptyDelete)(void);
+@property(copy) void (^committed)(void);
+@end
+@implementation DeckEditor
+-(void)deleteBackward{
+ if(!self.markedTextRange&&!self.hasText){if(_emptyDelete)_emptyDelete();return;}
+ [super deleteBackward];
+}
+-(void)unmarkText{[super unmarkText];if(_committed)_committed();}
+@end
+@interface Deck:UIViewController<UITextViewDelegate>
+@property DeckEditor *editor;
+@property UILabel *composition;
+@property UIButton *keyboardButton;
+@property NSNumber *keyboardProbe,*keyboardToken;
+@property BOOL keyboardCapable;
+@property CGFloat coveredHeight;
 @property NSArray *layout;
 @property BOOL primary,switching,landOnFrame;
 @property BOOL supportsCarry,relativeDrag,passiveSwitch;
@@ -173,7 +190,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  }
  _drawer.backgroundColor=[color(0x09111e) colorWithAlphaComponent:.97];
  _sourceLabel.textColor=tone(Cyan);
- [self styleButton:_returnButton];[self styleButton:_collapseButton];
+ [self styleButton:_keyboardButton];[self styleButton:_returnButton];[self styleButton:_collapseButton];
  _floating.backgroundColor=[color(0x131f30) colorWithAlphaComponent:.88];
  _floating.layer.borderWidth=1;_floating.layer.borderColor=[color(0x95a8c4) colorWithAlphaComponent:.5].CGColor;
  for(int i=0;i<4;i++)[_floating viewWithTag:700+i].backgroundColor=color(0x60e3be);
@@ -230,6 +247,8 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  _finger.layer.borderColor=tone(Cyan).CGColor;_finger.layer.borderWidth=2.5;
  _finger.backgroundColor=[tone(Cyan) colorWithAlphaComponent:.24];
  [_board insertSubview:_finger aboveSubview:_display];
+ _keyboardButton=[self button:@"键盘" rect:CGRectMake(610,12,92,46) action:@selector(manualKeyboard)];
+ [_drawer addSubview:_keyboardButton];
  _returnButton=[self button:@"返回监控" rect:CGRectMake(714,12,132,46) action:@selector(toggle)];
  _collapseButton=[self button:@"收起  ﹀" rect:CGRectMake(852,12,112,46) action:@selector(closeDrawer)];
  [_drawer addSubview:_returnButton];[_drawer addSubview:_collapseButton];
@@ -348,7 +367,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
   name.minimumScaleFactor=.78;name.textColor=expanded?tone(Muted):tone(Ink);
  }
 }
--(void)openDrawer{
+-(void)openDrawer{[self hideKeyboard];
  if(!_viewing)return;
  [self cancelTouch];[self updateHint];_arrow.hidden=YES;_floating.hidden=YES;_drawer.hidden=NO;[self layoutScreenTab];[self layoutTiles];
  _drawer.transform=CGAffineTransformMakeTranslation(0,32);_drawer.alpha=0;
@@ -358,6 +377,99 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 }
 -(void)closeDrawer{
  [self dismissChoices];_drawer.hidden=YES;_floating.hidden=!_viewing;[self layoutScreenTab];[self layoutTiles];[self refreshCursor];
+}
+-(void)makeEditor{
+ _editor=[[DeckEditor alloc]initWithFrame:CGRectMake(-60,0,42,36)];
+ _editor.delegate=self;_editor.autocorrectionType=UITextAutocorrectionTypeNo;
+ _editor.autocapitalizationType=UITextAutocapitalizationTypeNone;
+ _editor.spellCheckingType=UITextSpellCheckingTypeNo;
+ _editor.smartQuotesType=UITextSmartQuotesTypeNo;_editor.smartDashesType=UITextSmartDashesTypeNo;
+ _editor.smartInsertDeleteType=UITextSmartInsertDeleteTypeNo;
+ _editor.accessibilityLabel=@"在 Mac 上输入";[self.view addSubview:_editor];
+ __weak Deck *weak=self;
+ _editor.emptyDelete=^{[weak sendInput:@"key" value:@"delete"];};
+ _editor.committed=^{[weak scheduleCommit];};
+ UIView *bar=[[UIView alloc]initWithFrame:CGRectMake(0,0,1024,48)];bar.autoresizingMask=UIViewAutoresizingFlexibleWidth;
+ _composition=[[UILabel alloc]initWithFrame:CGRectMake(20,0,660,48)];
+ _composition.autoresizingMask=UIViewAutoresizingFlexibleWidth;_composition.lineBreakMode=NSLineBreakByTruncatingHead;
+ [bar addSubview:_composition];
+ NSArray *titles=@[@"Tab",@"←",@"→",@"完成"];
+ for(NSInteger i=0;i<4;i++){
+  UIButton *b=[UIButton buttonWithType:UIButtonTypeCustom];b.frame=CGRectMake(694+i*80,2,74,44);
+  b.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin;b.tag=i;
+  [b setTitle:titles[i] forState:UIControlStateNormal];
+  b.titleLabel.font=[UIFont systemFontOfSize:i==1||i==2?23:17 weight:UIFontWeightSemibold];
+  [b addTarget:self action:@selector(editorButton:) forControlEvents:UIControlEventTouchUpInside];
+  [bar addSubview:b];
+ }
+ _editor.inputAccessoryView=bar;
+ [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardFrame:) name:UIKeyboardWillChangeFrameNotification object:nil];
+ [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardFrame:) name:UIKeyboardDidShowNotification object:nil];
+ [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardFrame:) name:UIKeyboardWillHideNotification object:nil];
+}
+-(void)keyboardFrame:(NSNotification*)note{
+ CGRect full=self.view.bounds;
+ CGRect keyboard=[self.view convertRect:[note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue] fromCoordinateSpace:self.view.window.screen.coordinateSpace];
+ CGRect overlap=CGRectIntersection(full,keyboard);
+ BOOL docked=!CGRectIsNull(overlap)&&overlap.size.width>full.size.width*.75&&CGRectGetMaxY(overlap)>=CGRectGetMaxY(full)-1;
+ _coveredHeight=_keyboardToken&&docked&&![note.name isEqual:UIKeyboardWillHideNotification]?overlap.size.height:0;
+ [self.view setNeedsLayout];
+ [UIView animateWithDuration:[note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue] animations:^{[self.view layoutIfNeeded];}];
+}
+-(void)sendInput:(NSString*)kind value:(NSString*)value{
+ if(!_keyboardToken||![self canTouch]||!value.length)return;
+ [_link send:@{@"token":_keyboardToken,@"display":_targetDisplay,@"generation":_targetGeneration,kind:value}];
+}
+-(void)commitInput{
+ if(!_keyboardToken||_editor.markedTextRange)return;
+ NSString *text=_editor.text;
+ if(!text.length)return;
+ _editor.text=@"";_composition.text=@"正在输入到 Mac";
+ for(NSUInteger pos=0;pos<text.length;){
+  NSUInteger n=MIN(512,text.length-pos);
+  if(pos+n<text.length&&CFStringIsSurrogateHighCharacter([text characterAtIndex:pos+n-1]))n--;
+  [self sendInput:@"insert" value:[text substringWithRange:NSMakeRange(pos,n)]];pos+=n;
+ }
+}
+-(void)scheduleCommit{
+ NSNumber *token=_keyboardToken;
+ mainAsync(^{if(token&&token==self.keyboardToken)[self commitInput];});
+}
+-(void)textViewDidChange:(UITextView*)view{
+ _composition.text=view.markedTextRange?view.text:@"正在输入到 Mac";
+ [self scheduleCommit];
+}
+-(void)editorButton:(UIButton*)button{
+ if(button.tag==3){[self commitInput];[self hideKeyboard];return;}
+ if(_editor.markedTextRange)return;
+ [self commitInput];[self sendInput:@"key" value:@[@"tab",@"left",@"right"][button.tag]];
+}
+-(void)hideKeyboard{
+ _keyboardProbe=nil;
+ if(_keyboardToken&&_connected)[_link send:@{@"keyboardEnd":_keyboardToken}];
+ _keyboardToken=nil;_editor.text=@"";_composition.text=nil;
+ [_editor resignFirstResponder];_coveredHeight=0;[self.view setNeedsLayout];
+}
+-(void)textViewDidEndEditing:(UITextView*)textView{if(_keyboardToken)[self hideKeyboard];}
+-(void)manualKeyboard{
+ [self closeDrawer];if(![self canTouch])return;
+ _keyboardProbe=@(++_inputSeq);
+ [_link send:@{@"keyboardRequest":@YES,@"seq":_keyboardProbe,@"display":_targetDisplay,@"generation":_targetGeneration}];
+}
+-(void)keyboardReply:(NSDictionary*)d{
+ if(![_targetDisplay isEqual:d[@"display"]]||![_targetGeneration isEqual:d[@"generation"]])return;
+ if(![d[@"keyboard"] isEqual:@YES]){
+  if([_keyboardProbe isEqual:d[@"token"]]||[_keyboardToken isEqual:d[@"token"]])[self hideKeyboard];
+  return;
+ }
+ if(![_keyboardProbe isEqual:d[@"token"]]||![self canTouch]||UIApplication.sharedApplication.applicationState!=UIApplicationStateActive)return;
+ _keyboardToken=_keyboardProbe;_keyboardProbe=nil;
+ _editor.keyboardAppearance=lightMode?UIKeyboardAppearanceLight:UIKeyboardAppearanceDark;
+ _composition.text=@"正在输入到 Mac";_composition.textColor=tone(Muted);
+ _editor.inputAccessoryView.backgroundColor=tone(Surface);
+ for(UIButton *b in _editor.inputAccessoryView.subviews)if([b isKindOfClass:UIButton.class])
+  [b setTitleColor:tone(b.tag==3?Cyan:Ink) forState:UIControlStateNormal];
+ if(![_editor becomeFirstResponder])[self hideKeyboard];
 }
 -(void)viewDidLoad{
  [super viewDidLoad];self.view.backgroundColor=color(0x09111e);
@@ -407,17 +519,19 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  pan.maximumNumberOfTouches=3;
  [_display addGestureRecognizer:tap];[_display addGestureRecognizer:hold];[_display addGestureRecognizer:pan];
  [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(suspended:) name:UIApplicationWillResignActiveNotification object:nil];
- [self makeOverlay];
+ [self makeOverlay];[self makeEditor];
  [self applyTheme];
  [self search];
  [NSTimer scheduledTimerWithTimeInterval:.1 target:self selector:@selector(poll) userInfo:nil repeats:YES];
 }
+-(UIInterfaceOrientationMask)supportedInterfaceOrientations{return UIInterfaceOrientationMaskLandscape;}
+-(UIInterfaceOrientation)preferredInterfaceOrientationForPresentation{return UIInterfaceOrientationLandscapeRight;}
 -(BOOL)prefersStatusBarHidden{return YES;}
 -(void)viewDidLayoutSubviews{
- [super viewDidLayoutSubviews];CGSize s=self.view.bounds.size;CGFloat z=MIN(s.width/1024,s.height/768);
+ [super viewDidLayoutSubviews];CGSize s=self.view.bounds.size;s.height=MAX(120,s.height-_coveredHeight);CGFloat z=MIN(s.width/1024,s.height/768);
  _board.transform=CGAffineTransformMakeScale(z,z);_board.center=CGPointMake(s.width/2,s.height/2);
 }
--(void)clear{
+-(void)clear{[self hideKeyboard];
  [self cancelTouch];_touchOK=NO;_targetDisplay=nil;_targetGeneration=nil;_lastReceipt=0;
  _carrySeq=0;_passiveSwitch=_switching=_landOnFrame=_primary=NO;_layout=nil;[self stopPlayer];_cursorCapable=NO;_fastPointer=NO;_supportsMotion=NO;self.connected=NO;_screenNote=nil;[_switcher setTitle:@"扩展屏  ↗" forState:UIControlStateNormal];_ready=NO;_viewing=NO;[self closeDrawer];_display.hidden=YES;_display.image=nil;
  for(UIView *v in _tiles)[v removeFromSuperview];[_tiles removeAllObjects];
@@ -487,7 +601,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 }
 -(CGRect)viewport{return deckViewport(_display.bounds,_layout);}
 -(void)swapScreen{[self switchToOther:CGPointMake(.5,.5)];}
--(void)switchToOther:(CGPoint)landing{
+-(void)switchToOther:(CGPoint)landing{[self hideKeyboard];
  if(!_viewing||!_ready||_switching||_layout.count!=8)return;
  _passiveSwitch=NO;
  if(_dragging&&_supportsCarry){
@@ -543,8 +657,9 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  _requested=0;
 }
 -(void)receive:(NSDictionary*)d{
+ if(d[@"keyboard"]){[self keyboardReply:d];return;}
  if(d[@"followed"]&&_viewing&&!_switching){
-  [self cancelTouch];_passiveSwitch=YES;_switching=YES;_oldToken=_targetGeneration;
+  [self hideKeyboard];[self cancelTouch];_passiveSwitch=YES;_switching=YES;_oldToken=_targetGeneration;
   _landing=CGPointMake([d[@"x"] doubleValue],[d[@"y"] doubleValue]);
   _opened=NSProcessInfo.processInfo.systemUptime;[self stopPlayer];_display.image=nil;
  }
@@ -561,6 +676,10 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
   if(_nativeVideo)_qualityButton.accessibilityHint=[_qualityButton.accessibilityHint stringByAppendingFormat:@"\n静止补帧  %d × %d  ·  %@",[d[@"captureW"] intValue],[d[@"captureH"] intValue],_player.decoderName?:@"准备解码"];
  }else _qualityButton.accessibilityHint=_qualityButton.enabled?(_player?@"视频连接中…":@"兼容画面"):@"请更新 Mac 端";
  _qualityInfo.text=_qualityButton.accessibilityHint;
+ _keyboardCapable=[d[@"keyboardCapable"] boolValue];
+ _keyboardButton.enabled=_keyboardCapable&&[d[@"touchOK"] boolValue]&&_inputMode!=2;
+ _keyboardButton.alpha=_keyboardButton.enabled?1:.4;
+ if((_keyboardToken||_keyboardProbe)&&(!_keyboardButton.enabled||![_targetDisplay isEqual:d[@"display"]]||![_targetGeneration isEqual:d[@"generation"]]))[self hideKeyboard];
  _supportsCarry=[d[@"dragSwitch"] boolValue];
  if((!_carrySeq&&(![_targetDisplay isEqual:d[@"display"]]||![_targetGeneration isEqual:d[@"generation"]]))||![d[@"touchOK"] boolValue])[self cancelTouch];
  BOOL changed=![_targetGeneration isEqual:d[@"generation"]];
@@ -660,12 +779,14 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  _lastMoveSent=t;
  [self sendTouch:final?@"settle":@"move" point:_padCursor delta:CGPointZero];
 }
--(void)modeChanged{
+-(void)modeChanged{[self hideKeyboard];
+ _keyboardButton.enabled=_keyboardCapable&&_touchOK&&_inputMode!=2;
+ _keyboardButton.alpha=_keyboardButton.enabled?1:.4;
  [self cancelTouch];
  [NSUserDefaults.standardUserDefaults setInteger:_inputMode forKey:@"inputMode17"];
  [self updateHint];[self refreshCursor];
 }
--(void)suspended:(NSNotification*)note{[self cancelTouch];}
+-(void)suspended:(NSNotification*)note{[self hideKeyboard];[self cancelTouch];}
 -(void)cancelTouch{
  _relativeDrag=NO;
  if(_carrySeq){[_link send:@{@"dropCarry":@(_carrySeq)}];_carrySeq=0;_passiveSwitch=YES;}
@@ -687,7 +808,11 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  BOOL final=[op isEqual:@"settle"];
  if(final)op=@"move";
  CGFloat limit=[op isEqual:@"coast"]?2400:240;
- NSDictionary *event=@{@"seq":@(++_inputSeq),@"touch":op,@"display":_targetDisplay,@"generation":_targetGeneration,
+ BOOL probe=_keyboardCapable&&[op isEqual:@"tap"];
+ if(probe||[op isEqual:@"right"]||[op isEqual:@"down"])[self hideKeyboard];
+ NSNumber *sequence=@(++_inputSeq);
+ if(probe)_keyboardProbe=sequence;
+ NSDictionary *event=@{@"seq":sequence,@"keyboardProbe":@(probe),@"touch":op,@"display":_targetDisplay,@"generation":_targetGeneration,
  @"x":@((p.x-v.origin.x)/v.size.width),@"y":@((p.y-v.origin.y)/v.size.height),
  @"dx":@(round(MIN(limit,MAX(-limit,delta.x)))),@"dy":@(round(MIN(limit,MAX(-limit,delta.y))))};
  if(!final&&_fastPointer&&([op isEqual:@"move"]||[op isEqual:@"drag"]))[_link sendPosition:event];
@@ -821,7 +946,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 }
 
 -(void)back:(UITapGestureRecognizer*)g{if(_viewing&&!_drawer.hidden)[self closeDrawer];}
--(void)toggle{
+-(void)toggle{[self hideKeyboard];
  if(!_viewing&&!_ready){
  NSString *msg=!_connected?@"请先连接 Mac":(!_screenNote.length||[_screenNote isEqual:@"扩展屏已关闭"]?@"请在 MacDeck 窗口点「开启扩展屏」。画面就绪后点「进入副屏」，点浮动按钮可打开快捷栏或返回监控。":[@"Mac 端提示 · " stringByAppendingString:_screenNote]);
  _notice.text=msg;
@@ -846,12 +971,17 @@ static UIWindow *show(UIWindow *w){w.rootViewController=[Deck new];[w makeKeyAnd
 @implementation Scene
 -(void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)sess options:(UISceneConnectionOptions*)opt API_AVAILABLE(ios(13.0)){
  self.window=show([[UIWindow alloc]initWithWindowScene:(UIWindowScene*)scene]);
+ if(@available(iOS 16.0,*)){
+  UIWindowSceneGeometryPreferencesIOS *landscape=[[UIWindowSceneGeometryPreferencesIOS alloc]initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
+  [(UIWindowScene*)scene requestGeometryUpdateWithPreferences:landscape errorHandler:nil];
+ }
 }
 @end
 @interface App:UIResponder<UIApplicationDelegate>
 @property(nonatomic,strong) UIWindow *window;
 @end
 @implementation App
+-(UIInterfaceOrientationMask)application:(UIApplication*)app supportedInterfaceOrientationsForWindow:(UIWindow*)window{return UIInterfaceOrientationMaskLandscape;}
 -(BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)options{
  if(@available(iOS 13.0,*)){}else self.window=show([[UIWindow alloc]initWithFrame:UIScreen.mainScreen.bounds]);
  return YES;

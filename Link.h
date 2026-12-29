@@ -6,6 +6,7 @@ static void mainAsync(dispatch_block_t b){dispatch_async(dispatch_get_main_queue
 @property MCNearbyServiceAdvertiser *ad;
 @property MCNearbyServiceBrowser *browser;
 @property MCPeerID *pending;
+@property NSMutableDictionary<MCPeerID*,NSNumber*> *candidates;
 @property NSObject *invitation;
 @property(copy) void (^message)(NSDictionary *);
 @property(copy) void (^frame)(NSData *);
@@ -23,7 +24,8 @@ static void mainAsync(dispatch_block_t b){dispatch_async(dispatch_get_main_queue
  _session=[[MCSession alloc]initWithPeer:me securityIdentity:nil encryptionPreference:MCEncryptionRequired];
  _session.delegate=self;
  if(host){
-  _ad=[[MCNearbyServiceAdvertiser alloc]initWithPeer:me discoveryInfo:@{@"video":@"1"} serviceType:service];
+  NSString *boot=[NSString stringWithFormat:@"%.0f",NSDate.date.timeIntervalSince1970*1000];
+  _ad=[[MCNearbyServiceAdvertiser alloc]initWithPeer:me discoveryInfo:@{@"video":@"1",@"boot":boot} serviceType:service];
   _ad.delegate=self; [_ad startAdvertisingPeer];
  }else{
   _browser=[[MCNearbyServiceBrowser alloc]initWithPeer:me serviceType:service];
@@ -31,7 +33,7 @@ static void mainAsync(dispatch_block_t b){dispatch_async(dispatch_get_main_queue
  }
 }
 -(void)invalidateBrowser{
- _browser.delegate=nil;[_browser stopBrowsingForPeers];_browser=nil;_pending=nil;
+ _browser.delegate=nil;[_browser stopBrowsingForPeers];_browser=nil;_pending=nil;_candidates=nil;
  _session.delegate=nil;[_session disconnect];_session=nil;
 }
 -(void)sendData:(NSData*)d{
@@ -87,23 +89,52 @@ static void mainAsync(dispatch_block_t b){dispatch_async(dispatch_get_main_queue
   });
  });
 }
+// A cached Bonjour record can still point to a dead port after a Mac restart.
+// Collect one short batch before committing to an invitation and showing a PIN.
 -(void)browser:(MCNearbyServiceBrowser*)b foundPeer:(MCPeerID*)p withDiscoveryInfo:(NSDictionary*)i{
- // Prefer current hosts over old Bonjour cache entries after an update.
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,[i[@"video"] isEqual:@"1"]?0:750*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+ mainAsync(^{
   if(b!=self.browser||self.pending||self.session.connectedPeers.count)return;
-  self.pending=p;
-  self.pin=[NSString stringWithFormat:@"%06u",arc4random_uniform(1000000)];
-  self.status([NSString stringWithFormat:@"%@   ·   请在 Mac 核对   %@",p.displayName,self.pin],NO);
-  [b invitePeer:p toSession:self.session withContext:[self.pin dataUsingEncoding:NSASCIIStringEncoding] timeout:90];
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,91*NSEC_PER_SEC),dispatch_get_main_queue(),^{if(self.pending==p){self.pending=nil;self.status(@"连接超时，请重新搜索",NO);}});
+  NSString *boot=i[@"boot"];
+  long long rank=[i[@"video"] isEqual:@"1"]?1:0;
+  if([boot isKindOfClass:NSString.class]&&boot.length==13&&
+     [boot rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location==NSNotFound)
+   rank=boot.longLongValue;
+  BOOL first=!self.candidates;
+  if(first)self.candidates=[NSMutableDictionary dictionary];
+  self.candidates[p]=@(rank);
+  if(!first)return;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,1300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+   if(b!=self.browser)return;
+   NSDictionary *batch=self.candidates;self.candidates=nil;
+   if(self.pending||self.session.connectedPeers.count||!batch.count)return;
+   MCPeerID *best=nil;
+   for(MCPeerID *candidate in batch)
+    if(!best||[batch[candidate] compare:batch[best]]==NSOrderedDescending)best=candidate;
+   self.pending=best;
+   self.pin=[NSString stringWithFormat:@"%06u",arc4random_uniform(1000000)];
+   self.status([NSString stringWithFormat:@"%@   ·   请在 Mac 核对   %@",best.displayName,self.pin],NO);
+   [b invitePeer:best toSession:self.session withContext:[self.pin dataUsingEncoding:NSASCIIStringEncoding] timeout:90];
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,91*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+    if(b==self.browser&&self.pending==best){self.pending=nil;self.status(@"连接超时，请重新搜索",NO);}
+   });
+  });
  });
 }
--(void)browser:(MCNearbyServiceBrowser*)b lostPeer:(MCPeerID*)p{}
+-(void)browser:(MCNearbyServiceBrowser*)b lostPeer:(MCPeerID*)p{
+ mainAsync(^{
+  if(b!=self.browser)return;
+  [self.candidates removeObjectForKey:p];
+  if([self.pending isEqual:p]&&!self.session.connectedPeers.count){
+   self.pending=nil;self.status(@"Mac 已离线，正在重新搜索…",NO);
+  }
+ });
+}
 -(void)advertiser:(MCNearbyServiceAdvertiser*)a didNotStartAdvertisingPeer:(NSError*)e{mainAsync(^{self.status(e.localizedDescription,NO);});}
 -(void)browser:(MCNearbyServiceBrowser*)b didNotStartBrowsingForPeers:(NSError*)e{mainAsync(^{self.status(e.localizedDescription,NO);});}
 -(void)session:(MCSession*)s peer:(MCPeerID*)p didChangeState:(MCSessionState)state{
  mainAsync(^{
   if(s!=self.session||state==MCSessionStateConnecting)return;
+  if(self.browser&&self.pending&&![self.pending isEqual:p])return;
   self.pending=nil;
   BOOL on=state==MCSessionStateConnected;
   self.status(on?p.displayName:@"连接已断开",on);

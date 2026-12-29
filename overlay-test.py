@@ -8,7 +8,7 @@ def call(*args):
 def ctl(*args):call('xcrun','simctl',args[0],sim,*args[1:])
 with tempfile.TemporaryDirectory() as tmp:
  os.chdir(tmp)
- for f in ['Mac.m','DeckStyle.h','DeckPointer.h','Motion.h','Player.h','Screen.h','Pad.m','Link.h','Pad.plist','Mac.plist','icon.png','build.sh','decoder-build.sh']:shutil.copy2(base/f,f)
+ for f in ['Mac.m','DeckStyle.h','DeckPointer.h','DeckTyping.h','Motion.h','Player.h','Screen.h','Pad.m','Link.h','Pad.plist','Mac.plist','icon.png','build.sh','decoder-build.sh']:shutil.copy2(base/f,f)
  call('bash',str(base/'decoder-build.sh'))
  Path('build').mkdir(exist_ok=True)
  shutil.copytree(base/'build/decoder','build/decoder')
