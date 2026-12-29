@@ -2,6 +2,7 @@
 #import "Link.h"
 #import "Player.h"
 #import "DeckStyle.h"
+#import "DeckPicker.h"
 static UIColor *color(int rgb){
  switch(rgb){
   case 0x09111e:return tone(Canvas);
@@ -108,7 +109,13 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 @property UIView *board;
 @property UILabel *status,*cpu,*mem,*network,*disk,*notice;
 @property Chart *a,*b;
-@property NSMutableArray *tiles;
+@property NSMutableArray<UIButton*> *tiles;
+@property NSString *launcherVersion;
+@property DeckPicker *picker;
+@property UIButton *lifted;
+@property UIView *ghost,*dropRing;
+@property CGPoint tileStart;
+@property BOOL tileMoved,savingSlots;
 @property UIButton *switcher;
 @property UIImageView *display;
 @property Player *player;
@@ -199,7 +206,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  _collapseButton.backgroundColor=tone(Surface);
  [self refreshChoices];
  _drawer.layer.borderWidth=1;_drawer.layer.borderColor=tone(Edge).CGColor;
- [_a setNeedsDisplay];[_b setNeedsDisplay];
+ [self layoutTiles];[_a setNeedsDisplay];[_b setNeedsDisplay];
 }
 // The display and controls share the 1024 x 768 coordinate space.
 -(void)makeOverlay{
@@ -365,6 +372,12 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
   name.frame=expanded?CGRectMake(3,58,90,23):CGRectMake(8,72,164,27);
   name.font=[UIFont systemFontOfSize:expanded?13:16 weight:UIFontWeightMedium];
   name.minimumScaleFactor=.78;name.textColor=expanded?tone(Muted):tone(Ink);
+  UILabel *plus=(UILabel*)[b viewWithTag:803];
+  if(plus){
+   plus.frame=expanded?CGRectMake(27,9,42,42):CGRectMake(66,17,48,48);
+   plus.textColor=name.textColor=tone(Cyan);plus.backgroundColor=[tone(Cyan) colorWithAlphaComponent:.11];
+   if(!expanded){b.backgroundColor=[tone(Surface) colorWithAlphaComponent:.68];b.layer.borderColor=[tone(Cyan) colorWithAlphaComponent:.35].CGColor;}
+  }
  }
 }
 -(void)openDrawer{[self hideKeyboard];
@@ -376,7 +389,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  }];
 }
 -(void)closeDrawer{
- [self dismissChoices];_drawer.hidden=YES;_floating.hidden=!_viewing;[self layoutScreenTab];[self layoutTiles];[self refreshCursor];
+ [self hidePicker];[self cancelTileDrag];[self dismissChoices];_drawer.hidden=YES;_floating.hidden=!_viewing;[self layoutScreenTab];[self layoutTiles];[self refreshCursor];
 }
 -(void)makeEditor{
  _editor=[[DeckEditor alloc]initWithFrame:CGRectMake(-60,0,42,36)];
@@ -412,6 +425,20 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  CGRect keyboard=[self.view convertRect:[note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue] fromCoordinateSpace:self.view.window.screen.coordinateSpace];
  CGRect overlap=CGRectIntersection(full,keyboard);
  BOOL docked=!CGRectIsNull(overlap)&&overlap.size.width>full.size.width*.75&&CGRectGetMaxY(overlap)>=CGRectGetMaxY(full)-1;
+ if(_picker){
+  CGRect blocked=CGRectIsNull(overlap)||[note.name isEqual:UIKeyboardWillHideNotification]?
+   CGRectZero:[self.view convertRect:overlap toView:_board];
+  // A portrait keyboard service can report zero height or just its accessory strip to
+  // a landscape-only scene. Reserve the corresponding edge in that case.
+  if(@available(iOS 13.0,*)){
+   if(![note.name isEqual:UIKeyboardWillHideNotification]&&full.size.width>full.size.height&&
+      (keyboard.size.height==0||(fabs(keyboard.size.width-full.size.height)<1&&keyboard.size.height<100))){
+    BOOL right=self.view.window.windowScene.interfaceOrientation==UIInterfaceOrientationLandscapeRight;
+    blocked=CGRectMake(right?672:0,0,352,768);
+   }
+  }
+  [_picker avoidKeyboard:blocked];
+ }
  _coveredHeight=_keyboardToken&&docked&&![note.name isEqual:UIKeyboardWillHideNotification]?overlap.size.height:0;
  [self.view setNeedsLayout];
  [UIView animateWithDuration:[note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue] animations:^{[self.view layoutIfNeeded];}];
@@ -531,7 +558,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  [super viewDidLayoutSubviews];CGSize s=self.view.bounds.size;s.height=MAX(120,s.height-_coveredHeight);CGFloat z=MIN(s.width/1024,s.height/768);
  _board.transform=CGAffineTransformMakeScale(z,z);_board.center=CGPointMake(s.width/2,s.height/2);
 }
--(void)clear{[self hideKeyboard];
+-(void)clear{[self hideKeyboard];_launcherVersion=nil;_savingSlots=NO;
  [self cancelTouch];_touchOK=NO;_targetDisplay=nil;_targetGeneration=nil;_lastReceipt=0;
  _carrySeq=0;_passiveSwitch=_switching=_landOnFrame=_primary=NO;_layout=nil;[self stopPlayer];_cursorCapable=NO;_fastPointer=NO;_supportsMotion=NO;self.connected=NO;_screenNote=nil;[_switcher setTitle:@"扩展屏  ↗" forState:UIControlStateNormal];_ready=NO;_viewing=NO;[self closeDrawer];_display.hidden=YES;_display.image=nil;
  for(UIView *v in _tiles)[v removeFromSuperview];[_tiles removeAllObjects];
@@ -715,20 +742,122 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  }
  if(d[@"wait"])_requested=0;
  if([d[@"result"] isKindOfClass:NSString.class])_notice.text=d[@"result"];
- if([d[@"apps"] isKindOfClass:NSArray.class]){
+ if([d[@"apps"] isKindOfClass:NSArray.class])[self showSlots:d];
+ if(d[@"appList"])[_picker receive:d];
+}
+-(void)hidePicker{
+ [_picker endEditing:YES];[_picker removeFromSuperview];_picker=nil;
+}
+-(void)editSlot:(NSInteger)slot action:(NSString*)action value:(NSNumber*)value{
+ if(!_connected||!_launcherVersion||_savingSlots)return;
+ NSMutableDictionary *edit=[@{@"editSlot":@(slot),@"launcher":_launcherVersion,action:value} mutableCopy];
+ if([action isEqual:@"choice"])edit[@"appList"]=_picker.listID;
+ _savingSlots=YES;[_link send:edit];
+}
+-(void)showPicker:(UIButton*)tile{
+ if(!_connected||!_launcherVersion||_savingSlots||_picker)return;
+ [self dismissChoices];
+ BOOL empty=[tile viewWithTag:803]!=nil;
+ _picker=[[DeckPicker alloc]initWithSlot:tile.tag name:empty?nil:tile.accessibilityLabel anchor:[tile convertRect:tile.bounds toView:_board]];
+ __weak Deck *weak=self;
+ _picker.action=^(NSString *action,NSNumber *value){
+  Deck *owner=weak;
+  if([action isEqual:@"list"]){
+   [owner.link send:@{@"appList":owner.picker.listID}];return;
+  }
+  if(value)[owner editSlot:owner.picker.slot action:action value:value];
+  [owner hidePicker];
+ };
+ [_board addSubview:_picker];
+ if(empty)[_picker choose];
+ UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification,_picker.panel);
+}
+-(void)cancelTileDrag{
+ _lifted.alpha=1;_lifted=nil;
+ [_ghost removeFromSuperview];_ghost=nil;
+ [_dropRing removeFromSuperview];_dropRing=nil;_tileMoved=NO;
+}
+-(UIButton*)slotAt:(CGPoint)point{
+ for(UIButton *tile in _tiles){
+  if(!tile.hidden&&CGRectContainsPoint([tile convertRect:tile.bounds toView:_board],point))return tile;
+ }
+ return nil;
+}
+-(void)tilePress:(UILongPressGestureRecognizer*)press{
+ UIButton *tile=(UIButton*)press.view;
+ CGPoint p=[press locationInView:_board];
+ if(press.state==UIGestureRecognizerStateBegan){
+  if(!_connected||_picker||_lifted||_savingSlots||!_launcherVersion)return;
+  _lifted=tile;_tileStart=p;_tileMoved=NO;
+  _ghost=[tile snapshotViewAfterScreenUpdates:NO];_ghost.userInteractionEnabled=NO;
+  _ghost.frame=[tile convertRect:tile.bounds toView:_board];
+  _ghost.layer.shadowColor=UIColor.blackColor.CGColor;_ghost.layer.shadowRadius=12;
+  _ghost.layer.shadowOpacity=.45;_ghost.layer.shadowOffset=CGSizeMake(0,6);
+  _ghost.transform=CGAffineTransformMakeScale(1.07,1.07);
+  _dropRing=[UIView new];_dropRing.userInteractionEnabled=NO;
+  _dropRing.layer.borderColor=tone(Cyan).CGColor;_dropRing.layer.borderWidth=2;
+  _dropRing.layer.cornerRadius=16;_dropRing.backgroundColor=[tone(Cyan) colorWithAlphaComponent:.12];
+  _dropRing.frame=[tile convertRect:tile.bounds toView:_board];
+  [self showPicker:tile];_picker.userInteractionEnabled=NO;
+  [_board addSubview:_dropRing];[_board addSubview:_ghost];tile.alpha=.25;
+  return;
+ }
+ if(tile!=_lifted)return;
+ if(!_tileMoved&&hypot(p.x-_tileStart.x,p.y-_tileStart.y)>10){
+  _tileMoved=YES;[self hidePicker];
+ }
+ UIButton *target=[self slotAt:p];
+ if(press.state==UIGestureRecognizerStateChanged){
+  if(_tileMoved)_ghost.center=CGPointMake(p.x,p.y-22);
+  _dropRing.hidden=!target;
+  if(target)_dropRing.frame=[target convertRect:target.bounds toView:_board];
+  return;
+ }
+ BOOL moved=_tileMoved;
+ [self cancelTileDrag];
+ if(press.state!=UIGestureRecognizerStateEnded){[self hidePicker];return;}
+ if(!moved){_picker.userInteractionEnabled=YES;return;}
+ if(!target||tile==target)return;
+ [self editSlot:tile.tag action:@"swap" value:@(target.tag)];
+ NSInteger from=tile.tag,to=target.tag;
+ [_tiles exchangeObjectAtIndex:from withObjectAtIndex:to];tile.tag=to;target.tag=from;
+ [UIView animateWithDuration:.16 animations:^{[self layoutTiles];}];
+}
+-(void)showSlots:(NSDictionary*)packet{
+ [self cancelTileDrag];[self hidePicker];_savingSlots=NO;
+ _launcherVersion=[packet[@"launcher"] isKindOfClass:NSString.class]?packet[@"launcher"]:nil;
  for(UIView *v in _tiles)[v removeFromSuperview];[_tiles removeAllObjects];
- _empty.hidden=[d[@"apps"] count]>0;
- for(NSDictionary *item in d[@"apps"]){
- NSUInteger i=_tiles.count;if(i>=10)break;
- UIButton *b=[self button:@"" rect:CGRectMake(36+(i%5)*193,496+(i/5)*124,180,111) action:@selector(launch:)];
- [_board insertSubview:b belowSubview:_display];b.tag=i;b.backgroundColor=color(0x152337);b.accessibilityLabel=item[@"name"];
- UIImageView *icon=[[UIImageView alloc]initWithFrame:CGRectMake(60,8,60,60)];icon.tag=801;icon.image=[UIImage imageWithData:[[NSData alloc]initWithBase64EncodedString:item[@"icon"] options:0]];[b addSubview:icon];
- UILabel *l=[self text:item[@"name"] rect:CGRectMake(8,72,164,27) size:16 tint:0xe0eaff];l.tag=802;l.textAlignment=NSTextAlignmentCenter;[b addSubview:l];[_tiles addObject:b];[self styleButton:b];
+ _empty.hidden=[packet[@"apps"] count]>0;
+ for(NSDictionary *item in packet[@"apps"]){
+  NSUInteger i=_tiles.count;if(i>=10)break;
+  if(![item isKindOfClass:NSDictionary.class]||![item[@"name"] isKindOfClass:NSString.class]||![item[@"icon"] isKindOfClass:NSString.class])break;
+  UIButton *b=[self button:@"" rect:CGRectZero action:@selector(launch:)];
+  [_board insertSubview:b belowSubview:_display];b.tag=i;b.accessibilityLabel=item[@"name"];
+  if([item[@"empty"] isEqual:@YES]){
+   UILabel *plus=[UILabel new];plus.tag=803;plus.text=@"+";plus.textAlignment=NSTextAlignmentCenter;
+   plus.font=[UIFont systemFontOfSize:35 weight:UIFontWeightLight];plus.layer.cornerRadius=14;
+   plus.clipsToBounds=YES;[b addSubview:plus];b.accessibilityHint=@"点按选择 Mac 应用";
+  }else{
+   UIImageView *icon=[UIImageView new];icon.tag=801;
+   icon.image=[UIImage imageWithData:[[NSData alloc]initWithBase64EncodedString:item[@"icon"] options:0]];[b addSubview:icon];
+   if(_launcherVersion){
+    UILongPressGestureRecognizer *hold=[[UILongPressGestureRecognizer alloc]initWithTarget:self action:@selector(tilePress:)];
+    hold.minimumPressDuration=.38;hold.cancelsTouchesInView=YES;[b addGestureRecognizer:hold];
+    b.accessibilityHint=@"点按启动，长按编辑，拖动换位";
+   }
+  }
+  UILabel *l=[self text:item[@"name"] rect:CGRectZero size:16 tint:0xe0eaff];l.tag=802;
+  l.textAlignment=NSTextAlignmentCenter;[b addSubview:l];[_tiles addObject:b];
  }
  [self layoutTiles];
- }
- }
--(void)launch:(UIButton*)button{if(_connected){[_link send:@{@"launch":@(button.tag)}];if(_viewing)[self closeDrawer];}}
+ if(_launcherVersion)_notice.text=@"轻点启动  ·  长按编辑  ·  拖动换位";
+}
+-(void)launch:(UIButton*)button{
+ if(!_connected||_lifted||_picker||_savingSlots)return;
+ if([button viewWithTag:803]){[self showPicker:button];return;}
+ [_link send:_launcherVersion?@{@"launch":@(button.tag),@"launcher":_launcherVersion}:@{@"launch":@(button.tag)}];
+ if(_viewing)[self closeDrawer];
+}
 -(void)poll{
  double t=NSProcessInfo.processInfo.systemUptime;
  if(_switching){if(t-_opened>10)[self toggle];return;}
@@ -786,7 +915,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  [NSUserDefaults.standardUserDefaults setInteger:_inputMode forKey:@"inputMode17"];
  [self updateHint];[self refreshCursor];
 }
--(void)suspended:(NSNotification*)note{[self hideKeyboard];[self cancelTouch];}
+-(void)suspended:(NSNotification*)note{[self hidePicker];[self cancelTileDrag];[self hideKeyboard];[self cancelTouch];}
 -(void)cancelTouch{
  _relativeDrag=NO;
  if(_carrySeq){[_link send:@{@"dropCarry":@(_carrySeq)}];_carrySeq=0;_passiveSwitch=YES;}

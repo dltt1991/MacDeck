@@ -8,6 +8,7 @@
 #import "DeckStyle.h"
 #import "DeckPointer.h"
 #import "DeckTyping.h"
+#import "DeckLauncher.h"
 
 @interface History:NSView
 @property NSMutableArray *values;
@@ -76,7 +77,7 @@ static NSDictionary *metrics(void){
 @property Screen *screen;
 @property BOOL followDrag,physicalDown,dragFromHere;
 @property NSUInteger carrySeq;
-@property NSMutableArray<NSURL*> *apps;
+@property DeckLauncher *launcher;
 @property NSButton *toggle;
 @property BOOL online,touchLocked,confirmed;
 @property BOOL segmented;
@@ -132,7 +133,7 @@ static NSDictionary *metrics(void){
  if(app.processIdentifier!=NSProcessInfo.processInfo.processIdentifier && app.processIdentifier<NSProcessInfo.processInfo.processIdentifier){[app activateWithOptions:NSApplicationActivateIgnoringOtherApps];[NSApp terminate:nil];return;}
  }
  _window=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,600,616) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
- _window.title=@"MacDeck  1.10.2";_window.titleVisibility=NSWindowTitleHidden;_window.titlebarAppearsTransparent=YES;
+ _window.title=@"MacDeck  1.11.0";_window.titleVisibility=NSWindowTitleHidden;_window.titlebarAppearsTransparent=YES;
  [_window center];[_window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
  NSImageView *mark=[[NSImageView alloc]initWithFrame:NSMakeRect(24,558,42,42)];
  mark.image=NSApp.applicationIconImage;mark.imageScaling=NSImageScaleProportionallyUpOrDown;
@@ -181,10 +182,7 @@ static NSDictionary *metrics(void){
  _toggle=[self button:@"开启扩展屏" frame:NSMakeRect(24,22,246,43) action:@selector(toggleDisplay) primary:YES];
  [self button:@"断开连接" frame:NSMakeRect(282,22,166,43) action:@selector(disconnect) primary:NO];
  [self button:@"退出" frame:NSMakeRect(460,22,116,43) action:@selector(quit) primary:NO];
- _apps=[NSMutableArray array];
- for(NSString *path in @[@"/System/Library/CoreServices/Finder.app",@"/System/Applications/Utilities/Terminal.app",@"/Applications/Visual Studio Code.app",@"/Applications/Google Chrome.app",@"/Applications/WeChat.app",@"/Applications/ChatGPT.app",@"/Applications/Xcode.app",@"/System/Applications/Utilities/Activity Monitor.app",@"/Applications/Termius.app",@"/Applications/Obsidian.app"]){
- if([NSFileManager.defaultManager fileExistsAtPath:path])[_apps addObject:[NSURL fileURLWithPath:path]];
- }
+ _launcher=[[DeckLauncher alloc]initWithDefaults:NSUserDefaults.standardUserDefaults];
  _typingQueue=dispatch_queue_create("deck.focus",DISPATCH_QUEUE_SERIAL);_screen=[Screen new];_link=[Link new];__weak Host *weak=self;
  _screen.note=^(NSString *s){if(!weak.screen.monitor)[weak.pointer reset];weak.detail.stringValue=s;if(weak.screen.jpeg&&weak.online)[weak tick];weak.toggle.title=weak.screen.monitor?@"关闭扩展屏":@"开启扩展屏";};
  _denyPair=[self button:@"拒绝" frame:NSMakeRect(342,484,84,38) action:@selector(denyRequest) primary:NO];
@@ -197,7 +195,7 @@ static NSDictionary *metrics(void){
   [h denyRequest];
   h.decision=decision;
   void (^activeDecision)(BOOL)=h.decision;
-  h.stats.stringValue=@"允许共享屏幕、触控、键盘输入和启动应用";h.allowPair.hidden=h.denyPair.hidden=NO;
+  h.stats.stringValue=@"允许共享屏幕、触控、键盘输入、查看应用列表和管理快捷方式";h.allowPair.hidden=h.denyPair.hidden=NO;
   h.state.stringValue=[NSString stringWithFormat:@"核对 iPad 配对码    %@",code];
   NSWindow *w=h.window;
   if(w.miniaturized)[w deminiaturize:nil];
@@ -216,7 +214,7 @@ static NSDictionary *metrics(void){
    [weak finishPair:NO message:@"配对超时 · 请在 iPad 点「重新搜索」"];
   }];
  };
- _link.status=^(NSString *s,BOOL on){[weak endTyping];[weak.screen useLocalCursor:NO];weak.online=on;weak.quality=0;weak.adaptive=(DeckQuality){0};weak.moveSeq=0;weak.segmented=NO;weak.confirmed=NO;weak.connectedAt=NSProcessInfo.processInfo.systemUptime;if(!weak.decision){weak.state.stringValue=on?@"●  已连接  ·  iPad":s;weak.stats.stringValue=on?@"正在同步监控数据…":@"请在 iPad 上点「重新搜索」以连接。";}if(on){[weak tick];[weak sendApps];}else [weak stop];};
+ _link.status=^(NSString *s,BOOL on){weak.launcher.listID=nil;weak.launcher.choices=nil;[weak endTyping];[weak.screen useLocalCursor:NO];weak.online=on;weak.quality=0;weak.adaptive=(DeckQuality){0};weak.moveSeq=0;weak.segmented=NO;weak.confirmed=NO;weak.connectedAt=NSProcessInfo.processInfo.systemUptime;if(!weak.decision){weak.state.stringValue=on?@"●  已连接  ·  iPad":s;weak.stats.stringValue=on?@"正在同步监控数据…":@"请在 iPad 上点「重新搜索」以连接。";}if(on){[weak tick];[weak sendApps];}else [weak stop];};
  _link.message=^(NSDictionary *d){[weak receive:d];};
  [_link start:@"MacDeck · Mac" host:YES];
  [self tick];[NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tick) userInfo:nil repeats:YES];
@@ -300,17 +298,7 @@ static NSDictionary *metrics(void){
   _detail.stringValue=@"请允许 MacDeck 录屏，退出并重新打开后再试。";
  }else [self refreshAccess];
 }
--(void)sendApps{
- NSMutableArray *items=[NSMutableArray array];
- for(NSURL *url in _apps){
- NSImage *img=[NSWorkspace.sharedWorkspace iconForFile:url.path];CGImageRef cg=[img CGImageForProposedRect:NULL context:nil hints:nil];
- NSBitmapImageRep *rep=[[NSBitmapImageRep alloc]initWithBitmapDataPlanes:NULL pixelsWide:96 pixelsHigh:96 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
- CGContextDrawImage([NSGraphicsContext graphicsContextWithBitmapImageRep:rep].CGContext,CGRectMake(0,0,96,96),cg);
- NSString *icon=[[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] base64EncodedStringWithOptions:0];
- [items addObject:@{@"name":url.lastPathComponent.stringByDeletingPathExtension,@"icon":icon?:@""}];
- }
- [_link send:@{@"apps":items}];
-}
+-(void)sendApps{[_link send:_launcher.snapshot];}
 -(void)stopMotion{
  if(_motionActivity){[NSProcessInfo.processInfo endActivity:_motionActivity];_motionActivity=nil;}
  _stillParts=nil;_partOffset=_partAck=0;[_pump invalidate];_pump=nil;_motion=nil;_screen.motionActive=NO;
@@ -589,9 +577,26 @@ static NSDictionary *metrics(void){
   deckAdapt(&_adaptive,_quality,_lastAck,_lastAck-_sentFirst,[d[@"busy"] isEqual:@YES]);
   _sentFirst=_sentSecond;
  }return;}
+ if(d[@"editSlot"]){
+  BOOL ok=[_launcher edit:d];
+  [self sendApps];
+  if(!ok)[_link send:@{@"result":@"列表已更新，请重新选择应用"}];
+  return;
+ }
+ if(d[@"appList"]){
+  MCSession *session=_link.session;
+  [_launcher loadList:d[@"appList"] completion:^(NSDictionary *reply){
+   if(self.online&&self.link.session==session)[self.link send:reply];
+  }];
+  return;
+ }
  if([d[@"launch"] isKindOfClass:NSNumber.class]){
- NSUInteger i=[d[@"launch"] unsignedIntegerValue];if(i>=_apps.count)return;
- [NSWorkspace.sharedWorkspace openApplicationAtURL:_apps[i] configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:^(NSRunningApplication *app,NSError *e){mainAsync(^{[self.link send:@{@"result":e.localizedDescription?:app.localizedName?:@"已启动"}];});}];
+ if(!deckAppIndex(d[@"launch"],_launcher.slots.count))return;
+ NSString *path=_launcher.slots[[d[@"launch"] unsignedIntegerValue]];
+ if((d[@"launcher"]&&![_launcher.revision isEqual:d[@"launcher"]])||!deckInstalled(path)){
+  [self sendApps];return;
+ }
+ [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:path] configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:^(NSRunningApplication *app,NSError *e){mainAsync(^{[self.link send:@{@"result":e.localizedDescription?:app.localizedName?:@"已启动"}];});}];
  }
  if(d[@"frame"]&&_screen.monitor){
  if(_motion)[self stopMotion];
