@@ -2,7 +2,10 @@
 set -eu
 cd "$(dirname "$0")"
 dir=$(mktemp -d)
-cp icon.png DeckStyle.h DeckPointer.h Mac.m Motion.h Player.h Screen.h Pad.m Pad.plist Mac.plist Link.h build.sh "$dir"
+bash decoder-build.sh
+mkdir "$dir/build"
+cp -R build/decoder "$dir/build/"
+cp -p decoder-build.sh icon.png DeckStyle.h DeckPointer.h Mac.m Motion.h Player.h Screen.h Pad.m Pad.plist Mac.plist Link.h build.sh "$dir"
 cd "$dir"
 sed -i '' "s/local.guotao.macdeck.host/local.guotao.macdeck.test$RANDOM/" Mac.plist
 service=decktest$RANDOM

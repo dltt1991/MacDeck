@@ -1,4 +1,27 @@
 #import <VideoToolbox/VideoToolbox.h>
+// Profile 0 means automatic. ACK time includes delivery and the iPad enqueue.
+typedef struct {
+ int level,good,bad;
+ double changed;
+} DeckQuality;
+static int deckAdapt(DeckQuality *q,int manual,double now,double rtt,BOOL pressure){
+ if(manual>=1&&manual<=4)return manual;
+ if(!q->level)*q=(DeckQuality){2,0,0,now};
+ if(!isfinite(rtt)||rtt<0)return q->level;
+ if(pressure||rtt>.125){
+  q->good=0;q->bad+=pressure||rtt>.28?3:1;
+  if(q->bad>=4&&q->level>1&&now-q->changed>1)
+   *q=(DeckQuality){q->level-1,0,0,now};
+ }else{
+  q->bad=0;
+  if(rtt<.060)q->good++;else q->good=0;
+  if(q->good>=36&&q->level<3&&now-q->changed>=4)
+   *q=(DeckQuality){q->level+1,0,0,now};
+ }
+ return q->level;
+}
+static int deckWidth(int level){return level==4?2048:level==3?1600:level==1?960:1280;}
+static int deckRate(int level){return level==4?14000000:level==3?8500000:level==1?1800000:4500000;}
 // The reliable channel carries AVCC samples in decoder order. Each packet
 // starts with 'V', then two big-endian 16-bit SPS/PPS lengths and both sets.
 static NSData *motionPacket(CMSampleBufferRef sample) {
@@ -25,12 +48,14 @@ static NSData *motionPacket(CMSampleBufferRef sample) {
 @property BOOL forceIDR;
 @property BOOL busy;
 @property int64_t index;
+@property int fps;
 @property CIContext *context;
 @property(copy) void (^output)(NSData *);
 @end
 @implementation Motion
--(instancetype)initWithWidth:(int)width height:(int)height {
+-(instancetype)initWithWidth:(int)width height:(int)height rate:(int)rate fps:(int)fps {
  if(!(self=[super init]))return nil;
+ _fps=fps;
  NSDictionary *input=@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),
  (__bridge NSString *)kCVPixelBufferWidthKey:@(width),(__bridge NSString *)kCVPixelBufferHeightKey:@(height),
  (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
@@ -38,9 +63,9 @@ static NSData *motionPacket(CMSampleBufferRef sample) {
  NSDictionary *config=@{(__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
  (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
  (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:(__bridge NSString *)kVTProfileLevel_H264_Main_AutoLevel,
- (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:@24,
- (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:@48,
- (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(width>1024?2600000:1550000)};
+ (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:@(fps),
+ (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(2*fps),
+ (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(rate)};
  if(VTSessionSetProperties(_encoder,(__bridge CFDictionaryRef)config)||VTCompressionSessionPrepareToEncodeFrames(_encoder))return nil;
  _context=[CIContext contextWithOptions:nil];_forceIDR=YES;return self;
 }
@@ -50,12 +75,12 @@ static NSData *motionPacket(CMSampleBufferRef sample) {
  CVPixelBufferRef dst=NULL;
  if(!pool||CVPixelBufferPoolCreatePixelBuffer(NULL,pool,&dst)){self.failed=YES;return;}
  CGFloat scale=(CGFloat)CVPixelBufferGetWidth(dst)/CVPixelBufferGetWidth(source);
- CIImage *scaled=[[CIImage imageWithCVPixelBuffer:source] imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
+ CIImage *scaled=[[CIImage imageWithCVPixelBuffer:source] imageByApplyingTransform:CGAffineTransformMakeScale(scale,(CGFloat)CVPixelBufferGetHeight(dst)/CVPixelBufferGetHeight(source))];
  [_context render:scaled toCVPixelBuffer:dst];
  NSDictionary *opts=_forceIDR?@{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES}:nil;
  _forceIDR=NO;self.busy=YES;
  __weak Motion *weak=self;
- OSStatus result=VTCompressionSessionEncodeFrameWithOutputHandler(_encoder,dst,CMTimeMake(++_index,24),CMTimeMake(1,24),(__bridge CFDictionaryRef)opts,NULL,^(OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef sample){
+ OSStatus result=VTCompressionSessionEncodeFrameWithOutputHandler(_encoder,dst,CMTimeMake(++_index,_fps),CMTimeMake(1,_fps),(__bridge CFDictionaryRef)opts,NULL,^(OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef sample){
   @autoreleasepool{
    NSData *packet=(!status&&sample)?motionPacket(sample):nil;
    dispatch_async(dispatch_get_main_queue(),^{

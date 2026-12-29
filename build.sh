@@ -20,14 +20,16 @@ fi
 pad=build/Payload/MacDeck.app
 sim=build/sim/MacDeck.app
 mkdir -p "$pad" "$sim"
+bash decoder-build.sh
 for dest in "$pad" "$sim";do
  # Xcode 27 links CoreMedia through an unbundled Swift overlay below iOS 12.2.
  sdk=iphoneos;target=arm64-apple-ios12.2
  if [[ "$dest" == "$sim" ]];then sdk=iphonesimulator;target=arm64-apple-ios15.0-simulator;fi
  sips -z 76 76 icon.png --out "$dest/Deck76.png" >/dev/null
  sips -z 152 152 icon.png --out "$dest/Deck76@2x.png" >/dev/null
+ cp build/decoder/OpenH264-LICENSE.txt "$dest/"
  cp Pad.plist "$dest/Info.plist"
- xcrun -sdk "$sdk" clang -target "$target" -fobjc-arc -O2 -Wno-deprecated-declarations -Werror=unguarded-availability -framework CoreGraphics -framework AVFoundation -framework CoreMedia -framework UIKit -framework Foundation -framework QuartzCore -framework MultipeerConnectivity Pad.m -o "$dest/MacDeck"
+ xcrun -sdk "$sdk" clang -target "$target" -fobjc-arc -O2 -Wno-deprecated-declarations -Werror=unguarded-availability -framework CoreGraphics -framework AVFoundation -framework CoreMedia -framework UIKit -framework Foundation -framework QuartzCore -framework MultipeerConnectivity -Ibuild/decoder -framework VideoToolbox -framework CoreVideo Pad.m "build/decoder/$sdk.a" -lc++ -o "$dest/MacDeck"
  if [[ "$sdk" == iphoneos ]]; then
   deps=$(xcrun otool -L "$dest/MacDeck")
   if [[ "$deps" == *"@rpath/"* || "$deps" == *libswift* || "$deps" != *"/CoreMedia.framework/CoreMedia "* ]]; then

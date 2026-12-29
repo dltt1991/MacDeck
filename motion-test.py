@@ -8,15 +8,22 @@ def call(*args):
 def ctl(*args):call('xcrun','simctl',args[0],sim,*args[1:])
 with tempfile.TemporaryDirectory() as tmp:
  os.chdir(tmp)
- for f in ['Mac.m','DeckStyle.h','DeckPointer.h','Motion.h','Player.h','Screen.h','Pad.m','Link.h','Pad.plist','Mac.plist','icon.png','build.sh']:shutil.copy(base/f,f)
+ for f in ['Mac.m','DeckStyle.h','DeckPointer.h','Motion.h','Player.h','Screen.h','Pad.m','Link.h','Pad.plist','Mac.plist','icon.png','build.sh','decoder-build.sh']:shutil.copy2(base/f,f)
+ call('bash',str(base/'decoder-build.sh'))
+ Path('build').mkdir(exist_ok=True)
+ shutil.copytree(base/'build/decoder','build/decoder')
  service='deck'+secrets.token_hex(5)
  pin=secrets.randbelow(900000)+100000
  for f in ['Link.h','Mac.plist','Pad.plist']:
   p=Path(f);p.write_text(p.read_text().replace('macdeck-v1',service).replace('local.guotao.macdeck.host','local.guotao.'+service).replace('arc4random_uniform(1000000)',str(pin)))
  p=Path("Screen.h");p.write_text(p.read_text().replace("if(!latest||!s)return;","if(!latest)return;"))
+ # Simulate a system decoder rejecting full-size video; verify real CPU playback.
+ p=Path("Player.h")
+ p.write_text(p.read_text().replace('if(self.forceSoftware||','if(CMVideoFormatDescriptionGetDimensions(_format).width==2048||self.forceSoftware||'))
  p=Path('Mac.m');s=p.read_text()
  s=s.replace('@"display":@(_screen.sourceID)','@"display":@77').replace('@"touchOK":@([self touchAllowed])','@"touchOK":@YES')
- s=s.replace(' if(d[@"dropCarry"]){',' if(d[@"dropCarry"]){fprintf(stderr,"command dropCarry\\n");')
+ s=s.replace('_motion=next;', '_motion=next;fprintf(stderr,"LEVEL %d %d %d\\n",level,w,h);')
+ s=s.replace(' if(d[@"dropCarry"]){' ,' if(d[@"dropCarry"]){fprintf(stderr,"command dropCarry\\n");')
  s=s.replace(' if(d[@"showMain"]){' ,' if(d[@"showMain"]){_screen.generation++;[self tick];return;} if(d[@"showMain"]){')
  s=s.replace('@"layout":layout,@"primary":@(_screen.primaryID!=0)','@"layout":(_screen.generation%2?@[@0,@0,@1470,@956,@-1024,@0,@1024,@768]:@[@-1024,@0,@1024,@768,@0,@0,@1470,@956]),@"primary":@(_screen.generation%2)')
  s=s.replace(' if(d[@"touch"]){' ,' if(d[@"touch"]){fprintf(stderr,"TOUCH %s %.3f %.3f\\n",[d[@"touch"] UTF8String],[d[@"x"] doubleValue],[d[@"y"] doubleValue]);return;')
@@ -62,13 +69,26 @@ with tempfile.TemporaryDirectory() as tmp:
   [self toggle];NSCAssert(_drawer.hidden&&!_floating.hidden,@"collapsed");for(UIButton *tile in _tiles)NSCAssert(tile.hidden,@"tile visible");
   [self positionLauncher:CGPointMake(1050,-12)];NSCAssert(_floating.center.x==982&&_floating.center.y==42,@"bounds");
   [self positionLauncher:CGPointMake(949,629)];
+  for(int k=0;k<3;k++){
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(k+1)*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+    [self openDrawer];
+    NSCAssert(self.qualityButton.enabled,@"quality support");
+    [self.qualityButton sendActionsForControlEvents:UIControlEventTouchUpInside];
+    NSInteger choice=k==0?1:k==1?3:4;
+    for(UIButton *row in self.menuCard.subviews)if([row isKindOfClass:UIButton.class]&&row.tag==choice){
+     [row sendActionsForControlEvents:UIControlEventTouchUpInside];break;
+    }
+    NSCAssert(self.qualityMode==choice&&!self.menuCard,@"choose quality");
+    [self closeDrawer];
+   });
+  }
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),dispatch_get_main_queue(),^{
    NSCAssert(self.gotVideo && self.player.layer.status==AVQueuedSampleBufferRenderingStatusRendering,@"video missing");
-   NSCAssert([self canTouch]&&self.inputMode.selectedSegmentIndex==1&&self.localCursor,@"trackpad default");
-   self.inputMode.selectedSegmentIndex=0;[self refreshCursor];
+   NSCAssert([self canTouch]&&self.inputMode==1&&self.localCursor,@"trackpad default");
+   self.inputMode=0;[self refreshCursor];
    NSCAssert(self.hideRemote&&!self.localCursor&&self.arrow.hidden,@"direct hides both arrows");
    [self sendTouch:@"tap" point:CGPointMake(512,384) delta:CGPointZero];
-   self.inputMode.selectedSegmentIndex=1;[self refreshCursor];
+   self.inputMode=1;[self refreshCursor];
    NSCAssert(self.localCursor&&!self.arrow.hidden,@"trackpad cursor");
    for(int mode=0;mode<2;mode++){
     self.theme.selectedSegmentIndex=mode;[self applyTheme];
@@ -103,14 +123,33 @@ with tempfile.TemporaryDirectory() as tmp:
     g.state=UIGestureRecognizerStateEnded;g.numberOfTouches=0;[self pan:(id)g];
     [self screenTap:(id)g];
    }
-   self.inputMode.selectedSegmentIndex=2;[self refreshCursor];
+   self.inputMode=2;[self refreshCursor];
    NSCAssert(!self.hideRemote&&self.arrow.hidden,@"view only restores captured cursor");
    [self sendTouch:@"right" point:CGPointMake(512,384) delta:CGPointZero];
-   self.inputMode.selectedSegmentIndex=0;[self refreshCursor];
+   self.inputMode=0;[self refreshCursor];
    NSCAssert(self.hideRemote&&self.arrow.hidden,@"return to direct");
    [self.floating sendActionsForControlEvents:UIControlEventTouchUpInside];
    NSCAssert(![self canTouch],@"drawer blocks direct touch");
    NSCAssert(self.swapButton.hidden && !self.drawer.hidden && self.floating.hidden,@"expand");for(UIButton *tile in self.tiles)NSCAssert(!tile.hidden && tile.superview==self.drawer,@"missing tile");
+  });
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+   [self.inputButton sendActionsForControlEvents:UIControlEventTouchUpInside];
+   NSCAssert(self.menuCard && ![self canTouch],@"input popup");
+   for(UIButton *row in self.menuCard.subviews)if([row isKindOfClass:UIButton.class]&&row.tag==1){
+    [row sendActionsForControlEvents:UIControlEventTouchUpInside];break;
+   }
+   NSCAssert(self.inputMode==1&&!self.menuCard,@"input option");
+   [self.inputButton sendActionsForControlEvents:UIControlEventTouchUpInside];
+   for(UIButton *row in self.menuCard.subviews)if([row isKindOfClass:UIButton.class]&&row.tag==0){
+    [row sendActionsForControlEvents:UIControlEventTouchUpInside];break;
+   }
+   NSCAssert(self.inputMode==0&&!self.menuCard,@"direct restored");
+   [self.qualityButton sendActionsForControlEvents:UIControlEventTouchUpInside];
+   NSCAssert(self.menuCard && self.qualityInfo.text.length && ![self canTouch],@"quality popup");
+  });
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+   [self.menuBackdrop sendActionsForControlEvents:UIControlEventTouchUpInside];
+   NSCAssert(!self.menuCard&&!self.drawer.hidden,@"outside dismisses only popup");
   });
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,9*NSEC_PER_SEC),dispatch_get_main_queue(),^{
    NSCAssert(self.display.image && self.player.layer.hidden,@"still missing");[self.tiles[0] sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -127,7 +166,7 @@ with tempfile.TemporaryDirectory() as tmp:
    NSCAssert(!self.swapButton.hidden && self.swapButton.frame.origin.x==0 && self.primary && [self canTouch],@"main");
    [self sendTouch:@"tap" point:CGPointMake(512,5) delta:CGPointZero];
    [self sendTouch:@"tap" point:CGPointMake(512,384) delta:CGPointZero];
-   self.inputMode.selectedSegmentIndex=1;[self refreshCursor];
+   self.inputMode=1;[self refreshCursor];
    [self advanceCursor:CGPointMake(-420,0) final:YES];
   });
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,13*NSEC_PER_SEC),dispatch_get_main_queue(),^{
@@ -141,7 +180,7 @@ with tempfile.TemporaryDirectory() as tmp:
     h.point=CGPointMake(500,300);[self hold:(id)h];
     h.numberOfTouches=0;h.state=UIGestureRecognizerStateEnded;[self hold:(id)h];
     NSCAssert(!self.dragging && self.padCursor.x>270,@"move then release");
-    self.inputMode.selectedSegmentIndex=0;[self refreshCursor];
+    self.inputMode=0;[self refreshCursor];
     h.numberOfTouches=1;h.state=UIGestureRecognizerStateBegan;
     h.point=CGPointMake(2,300);h.delta=CGPointMake(-45,0);[self pan:(id)h];
     NSCAssert(self.switching && self.dragging && self.carrySeq,@"direct handoff");
@@ -151,6 +190,9 @@ with tempfile.TemporaryDirectory() as tmp:
   });
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,17*NSEC_PER_SEC),dispatch_get_main_queue(),^{
    NSCAssert(!self.primary && [self canTouch],@"back on secondary");
+   NSCAssert(self.qualityMode==4 && [self.player.decoderName isEqual:@"软件解码"],@"native CPU playback");
+   [self fallback];NSCAssert(self.qualityMode==3&&self.retryAt,@"native fallback");
+   self.qualityMode=0;[self qualityChanged];
    [self openDrawer];[self.returnButton sendActionsForControlEvents:UIControlEventTouchUpInside];
    NSCAssert(!self.viewing && self.drawer.hidden && self.floating.hidden,@"return");
    self.notice.text=@"PASS";
@@ -165,7 +207,7 @@ with tempfile.TemporaryDirectory() as tmp:
  proc=sp.Popen([str(host/'Contents/MacOS/MacDeck')],stderr=open(base/"build/test-encoder.log","w"))
  try:
   ctl('install','build/sim/MacDeck.app')
-  ctl('launch',bundle,'-lightMode','NO','-inputMode','0')
+  ctl('launch',bundle,'-lightMode','NO','-inputMode','0','-streamQuality','0','-inputMode17','1')
   for delay,name in [(3,"Video"),(4,"Still"),(13,"Completed")]:
    time.sleep(delay)
    ctl('io','screenshot','shot.png')
@@ -183,3 +225,8 @@ with tempfile.TemporaryDirectory() as tmp:
  actions=[line.split()[1] for line in events[3:-3] if not line.startswith('TOUCH drag ')]
  assert actions==['down','up','right','scroll','overview','tap','appWindows','tap','nextSpace','tap','previousSpace','tap'],events
  assert events[-3:]==['TOUCH move 0.500 0.500','TOUCH tap 0.500 0.500','TOUCH move 0.988 0.622'],events
+
+ log=(base/'build/test-encoder.log').read_text()
+ levels=[line for line in log.splitlines() if line.startswith("LEVEL ")]
+ assert levels[:4]==["LEVEL 2 1280 960","LEVEL 1 960 720","LEVEL 3 1600 1200","LEVEL 4 2048 1536"],levels
+ print("PASS quality changes, playback, still and gestures",levels[:4])

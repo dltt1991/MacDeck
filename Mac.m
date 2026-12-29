@@ -94,6 +94,10 @@ static NSDictionary *metrics(void){
 @property NSData *lastFrame;
 @property double lastSend;
 @property Motion *motion;
+@property DeckQuality adaptive;
+@property int quality,currentLevel,videoWidth,videoHeight;
+@property double sentFirst,sentSecond,lastEncodedAt;
+@property NSUInteger transferID;
 @property NSUInteger encoded,stillRequested,stillSent;
 @property NSInteger inFlight,acks;
 @property double activeUntil,reportTime,lastAck;
@@ -121,7 +125,7 @@ static NSDictionary *metrics(void){
  if(app.processIdentifier!=NSProcessInfo.processInfo.processIdentifier && app.processIdentifier<NSProcessInfo.processInfo.processIdentifier){[app activateWithOptions:NSApplicationActivateIgnoringOtherApps];[NSApp terminate:nil];return;}
  }
  _window=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,600,616) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
- _window.title=@"MacDeck  1.8.2";_window.titleVisibility=NSWindowTitleHidden;_window.titlebarAppearsTransparent=YES;
+ _window.title=@"MacDeck  1.9.1";_window.titleVisibility=NSWindowTitleHidden;_window.titlebarAppearsTransparent=YES;
  [_window center];[_window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
  NSImageView *mark=[[NSImageView alloc]initWithFrame:NSMakeRect(24,558,42,42)];
  mark.image=NSApp.applicationIconImage;mark.imageScaling=NSImageScaleProportionallyUpOrDown;
@@ -205,7 +209,7 @@ static NSDictionary *metrics(void){
    [weak finishPair:NO message:@"配对超时 · 请在 iPad 点「重新搜索」"];
   }];
  };
- _link.status=^(NSString *s,BOOL on){[weak.screen useLocalCursor:NO];weak.online=on;weak.moveSeq=0;weak.segmented=NO;weak.confirmed=NO;weak.connectedAt=NSProcessInfo.processInfo.systemUptime;if(!weak.decision){weak.state.stringValue=on?@"●  已连接  ·  iPad":s;weak.stats.stringValue=on?@"正在同步监控数据…":@"请在 iPad 上点「重新搜索」以连接。";}if(on){[weak tick];[weak sendApps];}else [weak stop];};
+ _link.status=^(NSString *s,BOOL on){[weak.screen useLocalCursor:NO];weak.online=on;weak.quality=0;weak.adaptive=(DeckQuality){0};weak.moveSeq=0;weak.segmented=NO;weak.confirmed=NO;weak.connectedAt=NSProcessInfo.processInfo.systemUptime;if(!weak.decision){weak.state.stringValue=on?@"●  已连接  ·  iPad":s;weak.stats.stringValue=on?@"正在同步监控数据…":@"请在 iPad 上点「重新搜索」以连接。";}if(on){[weak tick];[weak sendApps];}else [weak stop];};
  _link.message=^(NSDictionary *d){[weak receive:d];};
  [_link start:@"MacDeck · Mac" host:YES];
  [self tick];[NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tick) userInfo:nil repeats:YES];
@@ -305,14 +309,16 @@ static NSDictionary *metrics(void){
  _stillParts=nil;_partOffset=_partAck=0;[_pump invalidate];_pump=nil;_motion=nil;_screen.motionActive=NO;
  _inFlight=0;_encoded=_stillRequested=_stillSent=0;_acks=0;_activeUntil=0;
 }
--(void)startMotion{
- [self stopMotion];
- if(!_screen.latestBuffer||!_screen.monitor)return;
- int w=1024;
- _motion=[[Motion alloc]initWithWidth:w height:2*lround(w*.5*_screen.captureHeight/_screen.captureWidth)];
- if(!_motion){[_link send:@{@"fallback":@YES}];return;}
- _motionActivity=[NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"MacDeck 无线副屏视频"];
- _screen.motionActive=YES;
+// Change encoders only after the old queue drains. The first new frame is an IDR.
+-(BOOL)configureVideo:(int)level{
+ double width=_screen.captureWidth,height=_screen.captureHeight;
+ if(width<=0||height<=0)return NO;
+ double scale=MIN(1,deckWidth(level)/MAX(width,height));
+ int w=MAX(2,2*lround(width*scale/2)),h=MAX(2,2*lround(height*scale/2));
+ Motion *next=[[Motion alloc]initWithWidth:w height:h rate:deckRate(level) fps:level==4?12:24];
+ if(!next)return NO;
+ _motion=next;_currentLevel=level;_videoWidth=w;_videoHeight=h;
+ _encoded=_stillSent=0;_stillParts=nil;
  __weak Host *weak=self;
  NSUInteger streamToken=_screen.generation;
  _motion.output=^(NSData *packet){
@@ -320,8 +326,19 @@ static NSDictionary *metrics(void){
   if(!h||!h.online||!h.screen.monitor)return;
   if(streamToken!=h.screen.generation)return;
   if(![h validDisplay]){[h stop];return;}
+  double sent=NSProcessInfo.processInfo.systemUptime;
+  if(!h.inFlight)h.sentFirst=sent;else h.sentSecond=sent;
   [h.link sendData:packet];h.inFlight++;
  };
+ return YES;
+}
+-(void)startMotion{
+ [self stopMotion];
+ if(!_screen.latestBuffer||!_screen.monitor)return;
+ if(!_adaptive.level)_adaptive=(DeckQuality){2,0,0,NSProcessInfo.processInfo.systemUptime};
+ if(![self configureVideo:(_quality?:_adaptive.level)]){[_link send:@{@"fallback":@YES}];return;}
+ _motionActivity=[NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"MacDeck 无线副屏视频"];
+ _screen.motionActive=YES;
  double t=NSProcessInfo.processInfo.systemUptime;
  _activeUntil=t+8;_lastAck=_reportTime=t;
  _pump=[NSTimer timerWithTimeInterval:1.0/24 target:self selector:@selector(pumpFrame) userInfo:nil repeats:YES];
@@ -343,7 +360,7 @@ static NSDictionary *metrics(void){
  if(!_stillParts||_partSerial!=_screen.serial||!_motion)return;
  while(_partOffset<_stillParts.length&&_partOffset-_partAck<24576){
   NSUInteger len=MIN(8192,_stillParts.length-_partOffset);
-  uint32_t fields[]={htonl((uint32_t)_partSerial),htonl((uint32_t)_partOffset),htonl((uint32_t)_stillParts.length)};
+  uint32_t fields[]={htonl((uint32_t)_transferID),htonl((uint32_t)_partOffset),htonl((uint32_t)_stillParts.length)};
   NSMutableData *packet=[NSMutableData dataWithBytes:"S" length:1];
   [packet appendBytes:fields length:sizeof(fields)];
   [packet appendBytes:((const uint8_t*)_stillParts.bytes)+_partOffset length:len];
@@ -378,25 +395,30 @@ static NSDictionary *metrics(void){
   [self stopMotion];[self notifyFallback];return;
  }
  if(now-_reportTime>=1){
-  if(_acks&&_stillSent!=_screen.serial)_detail.stringValue=[NSString stringWithFormat:@"H.264  ·  %.0f 帧/秒  ·  静止 %@",_acks/(now-_reportTime),_screen.frameSize];
+  if(_acks&&_stillSent!=_screen.serial)_detail.stringValue=[NSString stringWithFormat:@"%d × %d  ·  %.1f Mbps  ·  %.0f 帧/秒",_videoWidth,_videoHeight,deckRate(_currentLevel)/1e6,_acks/(now-_reportTime)];
   _acks=0;_reportTime=now;
  }
  // Discard old captures before encoding, never after encoding a dependent frame.
+ int wanted=_quality?:_adaptive.level;
+ if(wanted!=_currentLevel){
+  if(_motion.busy||_inFlight)return;
+  if(![self configureVideo:wanted]){[self stopMotion];[self notifyFallback];return;}
+ }
  if(_inFlight>=2||_motion.busy)return;
  NSUInteger seq=_screen.serial;
  if(seq!=_encoded){
+  if(_currentLevel==4&&now-_lastEncodedAt<.075)return;
+  _lastEncodedAt=now;
   _stillParts=nil;
   if(!_inFlight)_lastAck=now;
   _encoded=seq;
   [_motion submit:(__bridge CVPixelBufferRef)_screen.latestBuffer];
- }else if(!_inFlight&&now-MAX(_screen.changedAt,_lastInput)>1.15&&_stillSent!=seq){
+ }else if(!_inFlight&&!_stillParts&&now-MAX(_screen.changedAt,_lastInput)>(_currentLevel==1?.9:.48)&&_stillSent!=seq){
   if(_screen.jpegSerial==seq){
    if(![self validDisplay]){[self stop];return;}
    if(_segmented){
-    _partSerial=seq;_partOffset=_partAck=0;_stillParts=_screen.jpeg;[self pumpStill];
-   }else [_link sendData:_screen.jpeg];
-   _stillSent=seq;
-   _detail.stringValue=[@"静止高清 · " stringByAppendingString:_screen.frameSize];
+    _transferID++;_partSerial=seq;_partOffset=_partAck=0;_stillParts=_screen.jpeg;[self pumpStill];
+   }else {[_link sendData:_screen.jpeg];_stillSent=seq;}
   }else if(_stillRequested!=seq){_stillRequested=seq;[_screen requestStill];}
  }
 }
@@ -433,9 +455,12 @@ static NSDictionary *metrics(void){
   return;
  }
  if(d[@"stillAck"]){
-  if(_stillParts&&[d[@"stillAck"] isEqual:@((uint32_t)_partSerial)]&&deckNumber(d[@"offset"],_partAck,_partOffset)){
+  if(_stillParts&&[d[@"stillAck"] isEqual:@((uint32_t)_transferID)]&&deckNumber(d[@"offset"],_partAck,_partOffset)){
    _partAck=[d[@"offset"] unsignedIntegerValue];
-   if(_partAck==_stillParts.length)_stillParts=nil;else [self pumpStill];
+   if(_partAck==_stillParts.length){
+    _stillSent=_partSerial;_stillParts=nil;
+    _detail.stringValue=[@"静止高清 · " stringByAppendingString:_screen.frameSize?:@""];
+   }else [self pumpStill];
   }
   return;
  }
@@ -464,9 +489,17 @@ static NSDictionary *metrics(void){
   return;
  }
  if(d[@"motionStop"]){[_pointer reset];[self stopMotion];return;}
+ if(d[@"quality"]&&deckNumber(d[@"quality"],0,4)){
+  int selection=[d[@"quality"] intValue];
+  if(_quality!=selection){_quality=selection;_adaptive=(DeckQuality){2,0,0,NSProcessInfo.processInfo.systemUptime};}
+ }
  if(d[@"motionStart"]){_followDrag=[d[@"followDrag"] isEqual:@YES];_physicalDown=_dragFromHere=NO;_segmented=[d[@"parts"] isEqual:@YES];[self startMotion];return;}
  if(d[@"motionPing"]){if(_motion)_activeUntil=NSProcessInfo.processInfo.systemUptime+8;else [self notifyFallback];return;}
- if(d[@"ack"]){if(_inFlight>0){_inFlight--;_acks++;_lastAck=NSProcessInfo.processInfo.systemUptime;}return;}
+ if(d[@"ack"]){if(_inFlight>0){
+  _inFlight--;_acks++;_lastAck=NSProcessInfo.processInfo.systemUptime;
+  deckAdapt(&_adaptive,_quality,_lastAck,_lastAck-_sentFirst,[d[@"busy"] isEqual:@YES]);
+  _sentFirst=_sentSecond;
+ }return;}
  if([d[@"launch"] isKindOfClass:NSNumber.class]){
  NSUInteger i=[d[@"launch"] unsignedIntegerValue];if(i>=_apps.count)return;
  [NSWorkspace.sharedWorkspace openApplicationAtURL:_apps[i] configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:^(NSRunningApplication *app,NSError *e){mainAsync(^{[self.link send:@{@"result":e.localizedDescription?:app.localizedName?:@"已启动"}];});}];
@@ -506,7 +539,7 @@ static NSDictionary *metrics(void){
   CGRect r=CGDisplayBounds(a),q=CGDisplayBounds(b);
   layout=@[@(r.origin.x),@(r.origin.y),@(r.size.width),@(r.size.height),@(q.origin.x),@(q.origin.y),@(q.size.width),@(q.size.height)];
  }
- [_link send:@{@"layout":layout,@"primary":@(_screen.primaryID!=0),@"changing":@(_screen.changing),@"display":@(_screen.sourceID),@"generation":@(_screen.generation),@"dragSwitch":@YES,@"cursorLayer":@YES,@"fastPointer":@YES,@"touchOK":@([self touchAllowed]),@"touchLocked":@(_touchLocked),@"m":m,@"screen":@(_screen.jpeg.length>0),@"screenNote":_detail.stringValue,@"starting":@(_screen.monitor!=nil),@"motion":@YES}];
+ [_link send:@{@"layout":layout,@"primary":@(_screen.primaryID!=0),@"changing":@(_screen.changing),@"display":@(_screen.sourceID),@"generation":@(_screen.generation),@"nativeVideo":@YES,@"captureW":@(_screen.captureWidth),@"captureH":@(_screen.captureHeight),@"videoLevel":@(_motion?_currentLevel:0),@"videoW":@(_videoWidth),@"videoH":@(_videoHeight),@"videoRate":@(deckRate(_currentLevel)),@"dragSwitch":@YES,@"cursorLayer":@YES,@"fastPointer":@YES,@"touchOK":@([self touchAllowed]),@"touchLocked":@(_touchLocked),@"m":m,@"screen":@(_screen.jpeg.length>0),@"screenNote":_detail.stringValue,@"starting":@(_screen.monitor!=nil),@"motion":@YES}];
 }
 -(void)resolutionChanged{
  [NSUserDefaults.standardUserDefaults setInteger:_resolution.indexOfSelectedItem forKey:@"resolution"];

@@ -199,7 +199,7 @@
  CIImage *image=[CIImage imageWithCVPixelBuffer:buf];
  NSData *data=nil;
  // iPad 1.2 accepts a maximum of 3,000,000 bytes per message.
- for(NSNumber *quality in @[@0.89,@0.76,@0.60,@0.42]){
+ for(NSNumber *quality in @[@0.95,@0.86,@0.76,@0.60,@0.42]){
   data=[self.ctx JPEGRepresentationOfImage:image colorSpace:rgb options:@{(__bridge NSString*)kCGImageDestinationLossyCompressionQuality:quality}];
   if(data.length&&data.length<=3000000)break;
  }

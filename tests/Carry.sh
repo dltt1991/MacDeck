@@ -13,6 +13,11 @@ cat >>build/carry.m <<'OBJC'
 @implementation CaptureMock
 -(void)selectPrimary:(BOOL)main{self.generation++;self.primaryID=main?CGMainDisplayID():0;}
 @end
+@interface MockLink:Link
+@end
+@implementation MockLink
+-(void)sendData:(NSData*)packet{}
+@end
 @interface HostMock:Host
 @end
 @implementation HostMock
@@ -25,7 +30,7 @@ sed -n '/^@interface Probe/,/^int main()/{ /^int main()/!p; }' tests/PointerTest
 cat >>build/carry.m <<'OBJC'
 int main(){@autoreleasepool{
  Host *h=[HostMock new];Probe *p=[Probe new];h.pointer=p;h.online=h.confirmed=YES;
- h.lastReceipt=NSProcessInfo.processInfo.systemUptime;h.link=[Link new];h.link.session=(id)[VirtualMock new];
+ h.lastReceipt=NSProcessInfo.processInfo.systemUptime;h.link=[MockLink new];h.link.session=(id)[VirtualMock new];
  h.screen=[CaptureMock new];h.screen.monitor=(id)[VirtualMock new];h.screen.jpeg=[@"x" dataUsingEncoding:NSUTF8StringEncoding];
  for(int i=0;i<2;i++){
  NSNumber *a=@(h.screen.sourceID),*gen=@(h.screen.generation);
@@ -40,6 +45,18 @@ int main(){@autoreleasepool{
  else [h receive:@{@"touch":@"up",@"seq":@4,@"display":@(h.screen.sourceID),@"generation":@(h.screen.generation),@"x":@.3,@"y":@.5}];
  assert(!p.held&&p.type==kCGEventLeftMouseUp);
  }
+ h.motion=[Motion new];h.segmented=YES;h.currentLevel=h.quality=2;
+ h.activeUntil=NSProcessInfo.processInfo.systemUptime+8;
+ h.screen.jpeg=[NSMutableData dataWithLength:32768];h.screen.serial=h.screen.jpegSerial=h.encoded=4;
+ h.lastInput=0;[h pumpFrame];NSUInteger first=h.transferID;
+ assert(h.stillParts && h.partOffset==24576 && h.stillSent==0);
+ [h receive:@{@"touch":@"tap",@"seq":@30,@"display":@(h.screen.sourceID),@"generation":@(h.screen.generation),@"x":@.5,@"y":@.5}];
+ assert(!h.stillParts);h.lastInput=0;[h pumpFrame];
+ assert(h.stillParts && h.transferID!=first);
+ [h receive:@{@"stillAck":@(first),@"offset":@8192}];assert(h.partAck==0);
+ [h receive:@{@"stillAck":@(h.transferID),@"offset":@8192}];assert(h.partOffset==32768);
+ [h receive:@{@"stillAck":@(h.transferID),@"offset":@32768}];assert(!h.stillParts&&h.stillSent==4);
+ puts("PASS interrupted still retry and stale ACK rejection");
  puts("PASS host drag across displays, stale motion, release on new display, release in transit");
 }}
 OBJC
