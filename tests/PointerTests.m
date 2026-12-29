@@ -55,8 +55,14 @@ int main(){@autoreleasepool{
   assert(!((p.mouseFlags|p.flags)&kCGEventFlagMaskControl));
   act(@"right");assert(p.rightDowns==right+1&&p.type==kCGEventRightMouseUp);
  }
+ for(NSString *action in @[@"zoomIn",@"zoomOut"]){
+  int before=p.count;p.lastZoom=0;act(action);act(action);
+  assert(p.count==before+3&&p.type==kCGEventKeyUp&&p.key==([action isEqual:@"zoomIn"]?24:27));
+  assert(p.downFlags==kCGEventFlagMaskCommand&&p.flags==0);
+  act(@"tap");assert(p.type==kCGEventLeftMouseUp&&!(p.mouseFlags&kCGEventFlagMaskCommand));
+ }
  int n=p.count;
  [p handle:@{@"touch":@"tap",@"x":@1.01,@"y":@0} bounds:r];
  act(@"unknown");act(@"drag");assert(n==p.count);
- puts("PASS boundaries, negative origin, HiDPI, double click, right click, drag/cancel, watchdog, scroll direction, inertia cancel, four desktop gestures followed by left/right taps, duplicate guard, rejected commands");
+ puts("PASS boundaries, negative origin, HiDPI, double click, right click, drag/cancel, watchdog, scroll direction, inertia cancel, zoom shortcuts, four desktop gestures followed by left/right taps, duplicate guard, rejected commands");
 }}

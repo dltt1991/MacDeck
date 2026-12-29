@@ -17,7 +17,7 @@ static BOOL deckNumber(id n,double low,double high){
 @property CGPoint speed;
 @property double lastStep;
 @property BOOL natural;
-@property double lastSystemGesture;
+@property double lastSystemGesture,lastZoom;
 @end
 @implementation DeckPointer
 -(void)post:(CGEventRef)event{
@@ -63,6 +63,18 @@ static BOOL deckNumber(id n,double low,double high){
  }];
 }
 // Fixed system actions only. Never accept keyboard events or key codes from the network.
+-(void)zoomIn:(BOOL)enlarge at:(CGPoint)p{
+ double now=NSProcessInfo.processInfo.systemUptime;
+ if(_held||now-_lastZoom<.06)return;
+ _lastZoom=now;[self reset];
+ // Command–equal and Command–minus are application zoom shortcuts.
+ CGKeyCode code=enlarge?24:27;
+ CGEventRef down=CGEventCreateKeyboardEvent(NULL,code,true),up=CGEventCreateKeyboardEvent(NULL,code,false);
+ if(!down||!up){if(down)CFRelease(down);if(up)CFRelease(up);return;}
+ [self mouse:kCGEventMouseMoved at:p];
+ CGEventSetFlags(down,kCGEventFlagMaskCommand);CGEventSetFlags(up,0);
+ [self post:down];[self post:up];
+}
 -(void)systemGesture:(NSString*)op at:(CGPoint)p{
  CGKeyCode key;
  if([op isEqual:@"overview"])key=126;
@@ -94,6 +106,9 @@ static BOOL deckNumber(id n,double low,double high){
  CGPoint p=deckPoint(bounds,[d[@"x"] doubleValue],[d[@"y"] doubleValue]);
  double now=NSProcessInfo.processInfo.systemUptime;
  [self stopScroll];
+ if([op isEqual:@"zoomIn"]||[op isEqual:@"zoomOut"]){
+  [self zoomIn:[op isEqual:@"zoomIn"] at:p];return;
+ }
  if([op isEqual:@"overview"]||[op isEqual:@"appWindows"]||[op isEqual:@"nextSpace"]||[op isEqual:@"previousSpace"]){
   [self systemGesture:op at:p];return;
  }

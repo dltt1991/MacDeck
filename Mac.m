@@ -133,7 +133,7 @@ static NSDictionary *metrics(void){
  if(app.processIdentifier!=NSProcessInfo.processInfo.processIdentifier && app.processIdentifier<NSProcessInfo.processInfo.processIdentifier){[app activateWithOptions:NSApplicationActivateIgnoringOtherApps];[NSApp terminate:nil];return;}
  }
  _window=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,600,616) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
- _window.title=@"MacDeck  1.11.0";_window.titleVisibility=NSWindowTitleHidden;_window.titlebarAppearsTransparent=YES;
+ _window.title=@"MacDeck  1.13.0";_window.titleVisibility=NSWindowTitleHidden;_window.titlebarAppearsTransparent=YES;
  [_window center];[_window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
  NSImageView *mark=[[NSImageView alloc]initWithFrame:NSMakeRect(24,558,42,42)];
  mark.image=NSApp.applicationIconImage;mark.imageScaling=NSImageScaleProportionallyUpOrDown;

@@ -4,6 +4,7 @@
 #import "Player.h"
 #import "DeckStyle.h"
 #import "DeckPicker.h"
+#import "DeckGlyphs.h"
 static UIColor *color(int rgb){
  switch(rgb){
   case 0x09111e:return tone(Canvas);
@@ -39,6 +40,54 @@ static const BOOL defaultReverseScroll=YES;
 -(void)reset{
  [super reset];_hasPair=_extraContact=NO;
 }
+@end
+// Resolve pinch versus parallel scrolling before the pan recognizer sends a
+// wheel event. Measure in the board's fixed coordinates, even while zooming.
+static NSInteger deckPinchIntent(CGFloat spread,CGFloat travel){
+ if(fabs(spread)>=8&&fabs(spread)>travel*1.2)return 1;
+ if(travel>=7)return -1;
+ return 0;
+}
+@interface DeckPinch:UIGestureRecognizer
+@property CGPoint origin,center;
+@property CGFloat distance,scale;
+@end
+@implementation DeckPinch
+-(void)sample:(UIEvent*)event began:(BOOL)began{
+ NSArray<UITouch*> *contacts=[event touchesForGestureRecognizer:self].allObjects;
+ BOOL active=self.state==UIGestureRecognizerStateBegan||self.state==UIGestureRecognizerStateChanged;
+ if(contacts.count>2||!contacts.count){
+  self.state=active?UIGestureRecognizerStateCancelled:UIGestureRecognizerStateFailed;return;
+ }
+ UIView *board=self.view.superview;
+ CGPoint a=[contacts[0] locationInView:board];
+ if(contacts.count==1){
+  if(began)_origin=a;
+  else if(hypot(a.x-_origin.x,a.y-_origin.y)>4)self.state=UIGestureRecognizerStateFailed;
+  return;
+ }
+ CGPoint b=[contacts[1] locationInView:board];
+ _center=CGPointMake((a.x+b.x)*.5,(a.y+b.y)*.5);
+ CGFloat distance=hypot(a.x-b.x,a.y-b.y);
+ if(began){
+  if(distance<12){self.state=UIGestureRecognizerStateFailed;return;}
+  _origin=_center;_distance=distance;_scale=1;return;
+ }
+ if(!_distance)return;
+ _scale=MAX(.01,distance/_distance);
+ if(active){self.state=UIGestureRecognizerStateChanged;return;}
+ NSInteger intent=deckPinchIntent(distance-_distance,hypot(_center.x-_origin.x,_center.y-_origin.y));
+ if(intent)self.state=intent>0?UIGestureRecognizerStateBegan:UIGestureRecognizerStateFailed;
+}
+-(void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event{[self sample:event began:YES];}
+-(void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event{[self sample:event began:NO];}
+-(void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event{
+ self.state=self.state==UIGestureRecognizerStatePossible?UIGestureRecognizerStateFailed:UIGestureRecognizerStateEnded;
+}
+-(void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event{
+ self.state=self.state==UIGestureRecognizerStatePossible?UIGestureRecognizerStateFailed:UIGestureRecognizerStateCancelled;
+}
+-(void)reset{[super reset];_distance=0;_scale=1;}
 @end
 @interface DeckPanel:UIView
 @end
@@ -131,6 +180,8 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 @property NSNumber *oldToken;
 @property ScreenTab *swapButton;
 @property UILabel *sourceLabel;
+@property UIImageView *sourceMark;
+@property NSString *qualitySummary;
 @property Link *link;
 @property UIView *board;
 @property UILabel *status,*cpu,*mem,*network,*disk,*notice;
@@ -181,6 +232,13 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 @property CGPoint holdPoint,scrollVelocity,scrollRemainder,threeDelta,threePoint;
 @property CGFloat scrollSpeed;
 @property BOOL reverseScroll;
+@property BOOL localZoom,pinching;
+@property CGFloat viewZoom,pinchBase,stepScale;
+@property CGPoint pinchAnchor;
+@property double lastZoomStep;
+@property UIButton *zoomBadge;
+@property UISegmentedControl *zoomChoice;
+
 @property UISlider *speedSlider;
 @property UISwitch *reverseSwitch;
 @property UILabel *speedText;
@@ -227,7 +285,8 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
   if(v!=_swapButton&&[v isKindOfClass:UIButton.class])[self styleButton:(UIButton*)v];
  }
  _drawer.backgroundColor=[color(0x09111e) colorWithAlphaComponent:.97];
- _sourceLabel.textColor=tone(Cyan);
+ _sourceLabel.textColor=_sourceMark.tintColor=tone(Cyan);
+ _keyboardButton.tintColor=_returnButton.tintColor=tone(Ink);_collapseButton.tintColor=tone(Muted);
  [self styleButton:_keyboardButton];[self styleButton:_returnButton];[self styleButton:_collapseButton];
  _floating.backgroundColor=[color(0x131f30) colorWithAlphaComponent:.88];
  _floating.layer.borderWidth=1;_floating.layer.borderColor=[color(0x95a8c4) colorWithAlphaComponent:.5].CGColor;
@@ -245,7 +304,8 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  _drawer.layer.cornerRadius=25;_drawer.layer.shadowOpacity=.24;
  _drawer.layer.shadowOffset=CGSizeMake(0,3);_drawer.layer.shadowRadius=14;
  _drawer.hidden=YES;[_board addSubview:_drawer];
- _sourceLabel=[self text:@"副屏" rect:CGRectMake(24,12,120,46) size:17 tint:0x60e3be];
+ _sourceMark=deckMark(DGScreen,CGRectMake(26,22,26,26),tone(Cyan));[_drawer addSubview:_sourceMark];
+ _sourceLabel=[self text:@"副屏" rect:CGRectMake(62,12,120,46) size:17 tint:0x60e3be];
  [_drawer addSubview:_sourceLabel];
  _swapButton=[[ScreenTab alloc]initWithFrame:CGRectZero];
  _swapButton.hidden=YES;_swapButton.opaque=NO;_swapButton.clipsToBounds=YES;
@@ -261,13 +321,17 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  NSNumber *mode=[settings objectForKey:@"inputMode17"];
  _inputMode=mode?MIN(2,MAX(0,mode.integerValue)):([settings integerForKey:@"inputMode"]==2?2:1);
  _qualityMode=MAX(0,MIN(4,[settings integerForKey:@"streamQuality"]));
- _inputButton=[self button:@"" rect:CGRectMake(148,12,226,46) action:@selector(showChoices:)];
- _qualityButton=[self button:@"" rect:CGRectMake(386,12,212,46) action:@selector(showChoices:)];
+ _inputButton=[self button:@"" rect:CGRectMake(284,12,166,46) action:@selector(showChoices:)];
+ _qualityButton=[self button:@"" rect:CGRectMake(462,12,140,46) action:@selector(showChoices:)];
  [_drawer addSubview:_inputButton];[_drawer addSubview:_qualityButton];
  _divider=[[UIView alloc]initWithFrame:CGRectMake(20,70,944,1)];[_drawer addSubview:_divider];
  _menuBackdrop=[[UIControl alloc]initWithFrame:_board.bounds];
  [_menuBackdrop addTarget:self action:@selector(dismissChoices) forControlEvents:UIControlEventTouchUpInside];
  _menuBackdrop.hidden=YES;[_board insertSubview:_menuBackdrop belowSubview:_drawer];
+ _localZoom=[settings boolForKey:@"localPinchZoom"];_viewZoom=1;
+ _zoomBadge=[self button:@"" rect:CGRectMake(431,15,162,44) action:@selector(resetZoom)];
+ _zoomBadge.hidden=YES;_zoomBadge.layer.cornerRadius=22;_zoomBadge.accessibilityHint=@"拖动平移，轻点还原画面";
+ [_zoomBadge addGestureRecognizer:[[UIPanGestureRecognizer alloc]initWithTarget:self action:@selector(moveZoom:)]];
  _padCursor=CGPointMake(512,384);
  // The tip, not the center of the arrow, is the click location.
  _arrow=[[UIView alloc]initWithFrame:CGRectMake(0,0,26,32)];
@@ -288,10 +352,10 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  _finger.layer.borderColor=tone(Cyan).CGColor;_finger.layer.borderWidth=2.5;
  _finger.backgroundColor=[tone(Cyan) colorWithAlphaComponent:.24];
  [_board insertSubview:_finger aboveSubview:_display];
- _keyboardButton=[self button:@"键盘" rect:CGRectMake(610,12,92,46) action:@selector(manualKeyboard)];
+ _keyboardButton=[self glyphButton:DGKeyboard name:@"键盘" rect:CGRectMake(614,12,64,46) action:@selector(manualKeyboard)];
  [_drawer addSubview:_keyboardButton];
- _returnButton=[self button:@"返回监控" rect:CGRectMake(714,12,132,46) action:@selector(toggle)];
- _collapseButton=[self button:@"收起  ﹀" rect:CGRectMake(852,12,112,46) action:@selector(closeDrawer)];
+ _returnButton=[self glyphButton:DGPulse name:@"返回监控" rect:CGRectMake(838,12,56,46) action:@selector(toggle)];
+ _collapseButton=[self glyphButton:DGDown name:@"收起" rect:CGRectMake(906,12,56,46) action:@selector(closeDrawer)];
  [_drawer addSubview:_returnButton];[_drawer addSubview:_collapseButton];
  _floating=[self button:@"" rect:CGRectMake(944,615,60,60) action:@selector(openDrawer)];
  _floating.layer.cornerRadius=30;_floating.layer.shadowOpacity=.3;
@@ -332,21 +396,32 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
   [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(_floating.center) forKey:@"launcherPosition"];
  }
 }
+-(UIButton*)glyphButton:(DeckGlyph)icon name:(NSString*)name rect:(CGRect)r action:(SEL)action{
+ UIButton *button=[self button:@"" rect:r action:action];
+ button.accessibilityLabel=name;button.tintColor=tone(Ink);
+ [button setImage:deckGlyph(icon) forState:UIControlStateNormal];
+ return button;
+}
 -(void)refreshChoices{
  for(UIButton *b in @[_inputButton,_qualityButton]){
   BOOL input=b==_inputButton;
-  NSString *key=input?@"交互方式":@"画质";
   NSString *value=input?_inputChoices[_inputMode]:_qualityChoices[_qualityMode];
   BOOL active=_menuCard&&_menuCard.tag==(input?1:2);
-  b.backgroundColor=tone(Control);b.layer.borderWidth=1;b.layer.borderColor=tone(active?Cyan:Edge).CGColor;
-  NSMutableAttributedString *title=[[NSMutableAttributedString alloc]initWithString:[key stringByAppendingString:@"    "] attributes:@{NSForegroundColorAttributeName:tone(Muted),NSFontAttributeName:[UIFont systemFontOfSize:14 weight:UIFontWeightMedium]}];
-  [title appendAttributedString:[[NSAttributedString alloc]initWithString:value attributes:@{NSForegroundColorAttributeName:tone(Ink),NSFontAttributeName:[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]}]];
-  [title appendAttributedString:[[NSAttributedString alloc]initWithString:active?@"    ▾":@"    ▴" attributes:@{NSForegroundColorAttributeName:tone(Cyan)}]];
-  [b setAttributedTitle:title forState:UIControlStateNormal];b.accessibilityLabel=key;b.accessibilityValue=value;
+  b.backgroundColor=active?[tone(Cyan) colorWithAlphaComponent:.1]:tone(Control);
+  b.layer.borderWidth=1;b.layer.borderColor=tone(active?Cyan:Edge).CGColor;
+  b.accessibilityLabel=input?@"交互方式":@"画质";b.accessibilityValue=value;
+  [b setTitle:value forState:UIControlStateNormal];b.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+  [b setTitleColor:tone(active?Cyan:Ink) forState:UIControlStateNormal];
+  [[b viewWithTag:811] removeFromSuperview];[[b viewWithTag:812] removeFromSuperview];
+  DeckGlyph icon=input?(_inputMode==0?DGTouch:(_inputMode==1?DGPad:DGLock)):DGImage;
+  UIImageView *mark=deckMark(icon,CGRectMake(15,11,24,24),tone(input?Cyan:Iris));mark.tag=811;[b addSubview:mark];
+  UIImageView *arrow=deckMark(active?DGDown:DGUp,CGRectMake(b.bounds.size.width-32,14,18,18),tone(active?Cyan:Muted));
+  arrow.tag=812;[b addSubview:arrow];
  }
 }
 -(void)dismissChoices{
  [_menuCard removeFromSuperview];_menuCard=nil;_menuBackdrop.hidden=YES;
+ _zoomChoice=nil;
  _speedSlider=nil;_reverseSwitch=nil;_speedText=nil;
  _qualityInfo=nil;_touchHint=nil;[self refreshChoices];
 }
@@ -354,6 +429,73 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  if(_menuCard.tag==1){_inputMode=row.tag;[self modeChanged];}
  else if(_menuCard.tag==2){_qualityMode=row.tag;[self qualityChanged];}
  [self dismissChoices];
+}
+-(void)refreshZoomChoice{
+ _zoomChoice.selectedSegmentIndex=_localZoom?1:0;
+ _zoomChoice.accessibilityHint=_localZoom?@"1–4 倍 · 拖动倍率条平移，轻点还原":@"前台应用需支持 ⌘＋ / ⌘− 快捷键";
+}
+-(void)selectZoom:(UISegmentedControl*)control{
+ _localZoom=control.selectedSegmentIndex==1;
+ [NSUserDefaults.standardUserDefaults setBool:_localZoom forKey:@"localPinchZoom"];
+ [self resetZoom];[self refreshZoomChoice];
+}
+-(void)addZoomControls{
+ UIView *line=[[UIView alloc]initWithFrame:CGRectMake(20,275,336,1)];line.backgroundColor=tone(Edge);[_menuCard addSubview:line];
+ [_menuCard addSubview:deckMark(DGZoom,CGRectMake(20,299,22,22),tone(Iris))];
+ [_menuCard addSubview:[self text:@"双指缩放" rect:CGRectMake(52,290,85,40) size:16 tint:0xf2f6ff]];
+ _zoomChoice=[[UISegmentedControl alloc]initWithItems:@[@"Mac 应用",@"iPad 画面"]];
+ _zoomChoice.frame=CGRectMake(150,288,206,44);_zoomChoice.accessibilityLabel=@"双指缩放目标";
+ _zoomChoice.tintColor=tone(Accent);
+ if(@available(iOS 13.0,*))_zoomChoice.selectedSegmentTintColor=tone(Accent);
+ [_zoomChoice setTitleTextAttributes:@{NSForegroundColorAttributeName:tone(Ink),NSFontAttributeName:[UIFont systemFontOfSize:14 weight:UIFontWeightMedium]} forState:UIControlStateNormal];
+ [_zoomChoice setTitleTextAttributes:@{NSForegroundColorAttributeName:tone(OnAccent)} forState:UIControlStateSelected];
+ [_zoomChoice addTarget:self action:@selector(selectZoom:) forControlEvents:UIControlEventValueChanged];[_menuCard addSubview:_zoomChoice];
+ [self refreshZoomChoice];
+}
+-(void)setViewZoom:(CGFloat)scale center:(CGPoint)center{
+ _viewZoom=MIN(4,MAX(1,scale));
+ CGRect v=[self viewport],board=_board.bounds;
+ CGFloat x=MAX(0,(v.size.width*_viewZoom-board.size.width)/2);
+ CGFloat y=MAX(0,(v.size.height*_viewZoom-board.size.height)/2);
+ CGFloat mx=CGRectGetMidX(board),my=CGRectGetMidY(board);
+ _display.transform=CGAffineTransformMakeScale(_viewZoom,_viewZoom);
+ _display.center=CGPointMake(MIN(mx+x,MAX(mx-x,center.x)),MIN(my+y,MAX(my-y,center.y)));
+ _zoomBadge.hidden=_viewZoom<=1||!_viewing||!_drawer.hidden;
+ [_zoomBadge setTitle:[NSString stringWithFormat:@"↔  %.0f%%  ·  还原",_viewZoom*100] forState:UIControlStateNormal];
+ [self paintCursor];
+}
+-(void)resetZoom{
+ _pinching=NO;
+ [self setViewZoom:1 center:CGPointMake(512,384)];
+}
+-(void)moveZoom:(UIPanGestureRecognizer*)gesture{
+ CGPoint delta=[gesture translationInView:_board];[gesture setTranslation:CGPointZero inView:_board];
+ CGPoint center=_display.center;
+ [self setViewZoom:_viewZoom center:CGPointMake(center.x+delta.x*_viewZoom,center.y+delta.y*_viewZoom)];
+}
+-(void)pinch:(DeckPinch*)g{
+ if(g.state==UIGestureRecognizerStateCancelled||g.state==UIGestureRecognizerStateFailed||
+    !_viewing||!_drawer.hidden||!_connected||!_ready||_switching||_landOnFrame||
+    (!_localZoom&&![self canTouch])||_dragging||_carrySeq){_pinching=NO;return;}
+ if(g.state==UIGestureRecognizerStateBegan){
+  _pinching=YES;_pinchBase=_viewZoom;_stepScale=1;_lastZoomStep=0;
+  _pinchAnchor=[_display convertPoint:g.origin fromView:_board];
+  _finger.hidden=YES;
+ }
+ if(!_pinching)return;
+ if(_localZoom){
+  CGFloat z=MIN(4,MAX(1,_pinchBase*g.scale));
+  CGPoint center=CGPointMake(g.center.x+(512-_pinchAnchor.x)*z,g.center.y+(384-_pinchAnchor.y)*z);
+  [self setViewZoom:z center:center];
+ }else{
+  CGFloat ratio=g.scale/_stepScale;
+  double now=NSProcessInfo.processInfo.systemUptime;
+  if((ratio>1.12||ratio<1/1.12)&&now-_lastZoomStep>.085){
+   _lastZoomStep=now;_stepScale=g.scale;
+   [self sendTouch:ratio>1?@"zoomIn":@"zoomOut" point:_inputMode==1?_padCursor:[self bounded:_pinchAnchor] delta:CGPointZero];
+  }
+ }
+ if(g.state==UIGestureRecognizerStateEnded)_pinching=NO;
 }
 -(void)refreshScrollControls{
  _speedSlider.value=_scrollSpeed;_reverseSwitch.on=_reverseScroll;
@@ -368,25 +510,33 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  [NSUserDefaults.standardUserDefaults setObject:@{@"speed":@(_scrollSpeed),@"reverse":@(_reverseScroll)} forKey:@"scrollOptions"];
 }
 -(void)addScrollControls{
- UIView *rule=[[UIView alloc]initWithFrame:CGRectMake(20,253,310,1)];
+ UIView *rule=[[UIView alloc]initWithFrame:CGRectMake(20,142,336,1)];
  rule.backgroundColor=tone(Edge);[_menuCard addSubview:rule];
- [_menuCard addSubview:[self text:@"双指滚动灵敏度" rect:CGRectMake(20,267,142,32) size:16 tint:0xf2f6ff]];
- _speedText=[self text:@"" rect:CGRectMake(163,267,80,32) size:16 tint:0x60e3be];
- _speedText.font=[UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightSemibold];[_menuCard addSubview:_speedText];
- UIButton *reset=[self button:@"恢复默认" rect:CGRectMake(246,261,94,44) action:@selector(changeScroll:)];
- reset.tag=620;reset.backgroundColor=UIColor.clearColor;reset.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
- [reset setTitleColor:tone(Iris) forState:UIControlStateNormal];[_menuCard addSubview:reset];
- _speedSlider=[[UISlider alloc]initWithFrame:CGRectMake(20,302,310,42)];
+ [_menuCard addSubview:deckMark(DGScroll,CGRectMake(20,158,22,22),tone(Iris))];
+ [_menuCard addSubview:[self text:@"滚动灵敏度" rect:CGRectMake(52,153,135,32) size:16 tint:0xf2f6ff]];
+ _speedText=[self text:@"" rect:CGRectMake(238,153,75,32) size:16 tint:0x60e3be];
+ _speedText.textAlignment=NSTextAlignmentRight;_speedText.font=[UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightSemibold];[_menuCard addSubview:_speedText];
+ UIButton *reset=[self glyphButton:DGReset name:@"恢复默认滚动设置" rect:CGRectMake(318,147,44,44) action:@selector(changeScroll:)];
+ reset.tag=620;reset.tintColor=tone(Muted);reset.backgroundColor=UIColor.clearColor;[_menuCard addSubview:reset];
+ _speedSlider=[[UISlider alloc]initWithFrame:CGRectMake(20,185,336,42)];
  _speedSlider.minimumValue=.25;_speedSlider.maximumValue=3;_speedSlider.minimumTrackTintColor=tone(Cyan);
  _speedSlider.maximumTrackTintColor=tone(Control);_speedSlider.accessibilityLabel=@"双指滚动灵敏度";
  [_speedSlider addTarget:self action:@selector(changeScroll:) forControlEvents:UIControlEventValueChanged];[_menuCard addSubview:_speedSlider];
- [_menuCard addSubview:[self text:@"反向滚动" rect:CGRectMake(20,353,200,26) size:16 tint:0xf2f6ff]];
- [_menuCard addSubview:[self text:@"相对于 Mac 的滚动方向" rect:CGRectMake(20,381,250,22) size:13 tint:0x95a8c4]];
- _reverseSwitch=[[UISwitch alloc]initWithFrame:CGRectZero];_reverseSwitch.center=CGPointMake(301,377);
+ [_menuCard addSubview:deckMark(DGReverse,CGRectMake(20,235,22,22),tone(Iris))];
+ [_menuCard addSubview:[self text:@"反向滚动" rect:CGRectMake(52,233,200,26) size:16 tint:0xf2f6ff]];
+ _reverseSwitch=[[UISwitch alloc]initWithFrame:CGRectZero];_reverseSwitch.center=CGPointMake(330,246);
  _reverseSwitch.onTintColor=tone(Accent);_reverseSwitch.accessibilityLabel=@"反向滚动";
  _reverseSwitch.backgroundColor=tone(Control);_reverseSwitch.layer.cornerRadius=16;
  [_reverseSwitch addTarget:self action:@selector(changeScroll:) forControlEvents:UIControlEventValueChanged];[_menuCard addSubview:_reverseSwitch];
  [self refreshScrollControls];
+}
+-(void)showMenuHelp{
+ BOOL input=_menuCard.tag==1;
+ NSString *message=input?@"双指轻点打开右键菜单，同向滑动滚动，捏合缩放。三指上滑打开调度中心，下滑查看应用窗口，左右滑动切换桌面。\n\n滚动方向以 Mac 为基准。点回转箭头恢复 0.5 倍反向滚动。\n\nMac 应用需要支持 ⌘= 和 ⌘− 快捷键。iPad 画面支持 1–4 倍缩放，拖动倍率条平移，轻点还原。":@"自动跟随网络和解码负载。流畅优先降低延迟，均衡兼顾清晰度，高清优先显示细节。原画按采集分辨率传输，最高 12 帧/秒。";
+ UIAlertController *help=[UIAlertController alertControllerWithTitle:input?@"手势与缩放":@"画质模式" message:message preferredStyle:UIAlertControllerStyleAlert];
+ if(@available(iOS 13.0,*))help.overrideUserInterfaceStyle=lightMode?UIUserInterfaceStyleLight:UIUserInterfaceStyleDark;
+ [help addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+ [self presentViewController:help animated:YES completion:nil];
 }
 -(void)showChoices:(UIButton*)sender{
  BOOL input=sender==_inputButton;
@@ -394,32 +544,43 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  BOOL close=_menuCard.tag==kind;
  [self dismissChoices];if(close||_drawer.hidden)return;
  NSArray *choices=input?_inputChoices:(_nativeVideo?_qualityChoices:[_qualityChoices subarrayWithRange:NSMakeRange(0,4)]);
- NSArray *notes=input?@[@"点按操作 · 双指轻点右键",@"滑动指针 · 长按拖动",@"仅查看画面"]:@[@"随网络和解码负载调整",@"优先降低延迟",@"兼顾清晰度和延迟",@"优先显示细节",@"采集分辨率 · 最高 12 帧/秒"];
+ NSArray *notes=input?@[@"点按操作，双指轻点右键",@"滑动指针，长按拖动",@"仅查看画面"]:@[@"随网络和解码负载调整",@"优先降低延迟",@"兼顾清晰度和延迟",@"优先显示细节",@"采集分辨率，最高 12 帧每秒"];
+ const DeckGlyph gestures[]={DGTouch,DGPad,DGLock},quality[]={DGAuto,DGBolt,DGTune,DGHigh,DGFull};
  NSInteger current=input?_inputMode:_qualityMode;
- CGFloat h=input?421:116+choices.count*52;
- CGFloat x=_drawer.frame.origin.x+CGRectGetMidX(sender.frame)-175;
- _menuCard=[[UIView alloc]initWithFrame:CGRectMake(x,564-h,350,h)];
+ CGFloat h=input?350:197,w=input?376:408;
+ CGFloat x=_drawer.frame.origin.x+CGRectGetMidX(sender.frame)-w/2;
+ _menuCard=[[UIView alloc]initWithFrame:CGRectMake(x,564-h,w,h)];
  _menuCard.tag=kind;_menuCard.layer.cornerRadius=20;_menuCard.backgroundColor=tone(Surface);
  _menuCard.layer.borderWidth=1;_menuCard.layer.borderColor=tone(Edge).CGColor;
  _menuCard.layer.shadowOpacity=.24;_menuCard.layer.shadowRadius=16;_menuCard.layer.shadowOffset=CGSizeMake(0,4);
  _menuBackdrop.hidden=NO;[_board addSubview:_menuCard];[self refreshChoices];
- UILabel *heading=[self text:input?@"交互方式":@"画面质量" rect:CGRectMake(20,9,300,34) size:17 tint:0xf2f6ff];
+ UILabel *heading=[self text:input?@"交互方式":@"画质" rect:CGRectMake(20,8,120,36) size:17 tint:0xf2f6ff];
  [_menuCard addSubview:heading];
+ UIButton *help=[self glyphButton:DGHelp name:@"使用帮助" rect:CGRectMake(w-54,3,44,44) action:@selector(showMenuHelp)];
+ help.tag=621;help.tintColor=tone(Muted);help.backgroundColor=UIColor.clearColor;[_menuCard addSubview:help];
+ CGFloat width=(w-32-8*(choices.count-1))/choices.count;
  for(NSInteger i=0;i<choices.count;i++){
   BOOL chosen=i==current;
-  UIButton *row=[self button:@"" rect:CGRectMake(10,47+52*i,330,48) action:@selector(chooseOption:)];
+  UIButton *row=[self button:@"" rect:CGRectMake(16+(width+8)*i,50,width,76) action:@selector(chooseOption:)];
   row.tag=i;row.accessibilityLabel=choices[i];row.accessibilityHint=notes[i];
   if(chosen)row.accessibilityTraits|=UIAccessibilityTraitSelected;
-  row.backgroundColor=chosen?[tone(Cyan) colorWithAlphaComponent:.12]:UIColor.clearColor;
+  row.backgroundColor=chosen?[tone(Cyan) colorWithAlphaComponent:.12]:tone(Canvas);
+  if(chosen){row.layer.borderWidth=1.3;row.layer.borderColor=[tone(Cyan) colorWithAlphaComponent:.78].CGColor;
+   [row addSubview:deckMark(DGCheck,CGRectMake(width-18,5,13,13),tone(Cyan))];}
   [_menuCard addSubview:row];
-  UILabel *title=[self text:choices[i] rect:CGRectMake(12,0,80,48) size:16 tint:0xf2f6ff];
-  title.textColor=chosen?tone(Cyan):tone(Ink);[row addSubview:title];
-  UILabel *note=[self text:notes[i] rect:CGRectMake(96,0,193,48) size:14 tint:0x95a8c4];[row addSubview:note];
-  if(chosen)[row addSubview:[self text:@"✓" rect:CGRectMake(298,0,28,48) size:18 tint:0x60e3be]];
+  [row addSubview:deckMark(input?gestures[i]:quality[i],CGRectMake((width-26)/2,11,26,26),tone(chosen?Cyan:Ink))];
+  UILabel *title=[self text:choices[i] rect:CGRectMake(2,42,width-4,24) size:14 tint:0xf2f6ff];
+  title.textAlignment=NSTextAlignmentCenter;title.textColor=tone(chosen?Cyan:Muted);[row addSubview:title];
  }
- UILabel *info=[self text:sender.accessibilityHint?:@"" rect:CGRectMake(20,input?202:h-62,310,input?44:54) size:14 tint:0x95a8c4];
- info.numberOfLines=2;[_menuCard addSubview:info];
- if(input){_touchHint=info;[self updateHint];[self addScrollControls];}else _qualityInfo=info;
+ if(input){
+  _touchHint=[self text:@"" rect:CGRectMake(136,9,176,32) size:13 tint:0x95a8c4];
+  _touchHint.textAlignment=NSTextAlignmentRight;[_menuCard addSubview:_touchHint];[self updateHint];
+  [self addScrollControls];[self addZoomControls];
+ }else{
+  [_menuCard addSubview:deckMark(DGPulse,CGRectMake(22,150,22,22),tone(Iris))];
+  _qualityInfo=[self text:_qualitySummary?:_qualityButton.accessibilityHint rect:CGRectMake(56,136,w-76,50) size:14 tint:0x95a8c4];
+  _qualityInfo.numberOfLines=2;[_menuCard addSubview:_qualityInfo];
+ }
  UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification,heading);
 }
 -(void)layoutTiles{
@@ -450,14 +611,14 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 }
 -(void)openDrawer{[self hideKeyboard];
  if(!_viewing)return;
- [self cancelTouch];[self updateHint];_arrow.hidden=YES;_floating.hidden=YES;_drawer.hidden=NO;[self layoutScreenTab];[self layoutTiles];
+ [self cancelTouch];[self updateHint];_arrow.hidden=YES;_floating.hidden=YES;_zoomBadge.hidden=YES;_drawer.hidden=NO;[self layoutScreenTab];[self layoutTiles];
  _drawer.transform=CGAffineTransformMakeTranslation(0,32);_drawer.alpha=0;
  [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled()?0:.18 animations:^{
   self.drawer.transform=CGAffineTransformIdentity;self.drawer.alpha=1;
  }];
 }
 -(void)closeDrawer{
- [self hidePicker];[self cancelTileDrag];[self dismissChoices];_drawer.hidden=YES;_floating.hidden=!_viewing;[self layoutScreenTab];[self layoutTiles];[self refreshCursor];
+ [self hidePicker];[self cancelTileDrag];[self dismissChoices];_drawer.hidden=YES;_floating.hidden=!_viewing;_zoomBadge.hidden=!_viewing||_viewZoom<=1;[self layoutScreenTab];[self layoutTiles];[self refreshCursor];
 }
 -(void)makeEditor{
  _editor=[[DeckEditor alloc]initWithFrame:CGRectMake(-60,0,42,36)];
@@ -612,6 +773,9 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  [_display addGestureRecognizer:secondary];
  UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc]initWithTarget:self action:@selector(pan:)];
  pan.maximumNumberOfTouches=3;
+ DeckPinch *pinch=[[DeckPinch alloc]initWithTarget:self action:@selector(pinch:)];
+ [_display addGestureRecognizer:pinch];
+ [pan requireGestureRecognizerToFail:pinch];
  [tap requireGestureRecognizerToFail:secondary];
  [secondary requireGestureRecognizerToFail:pan];
  [_display addGestureRecognizer:tap];[_display addGestureRecognizer:hold];[_display addGestureRecognizer:pan];
@@ -628,7 +792,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  [super viewDidLayoutSubviews];CGSize s=self.view.bounds.size;s.height=MAX(120,s.height-_coveredHeight);CGFloat z=MIN(s.width/1024,s.height/768);
  _board.transform=CGAffineTransformMakeScale(z,z);_board.center=CGPointMake(s.width/2,s.height/2);
 }
--(void)clear{[self hideKeyboard];_launcherVersion=nil;_savingSlots=NO;
+-(void)clear{[self resetZoom];[self hideKeyboard];_launcherVersion=nil;_savingSlots=NO;
  [self cancelTouch];_touchOK=NO;_targetDisplay=nil;_targetGeneration=nil;_lastReceipt=0;
  _carrySeq=0;_passiveSwitch=_switching=_landOnFrame=_primary=NO;_layout=nil;[self stopPlayer];_cursorCapable=NO;_fastPointer=NO;_supportsMotion=NO;self.connected=NO;_screenNote=nil;[_switcher setTitle:@"扩展屏  ↗" forState:UIControlStateNormal];_ready=NO;_viewing=NO;[self closeDrawer];_display.hidden=YES;_display.image=nil;
  for(UIView *v in _tiles)[v removeFromSuperview];[_tiles removeAllObjects];
@@ -772,7 +936,9 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
   _qualityButton.accessibilityHint=[NSString stringWithFormat:@"动态 %@  ·  %d × %d  ·  目标 %.1f Mbps",_qualityChoices[level],[d[@"videoW"] intValue],[d[@"videoH"] intValue],[d[@"videoRate"] doubleValue]/1e6];
   if(_nativeVideo)_qualityButton.accessibilityHint=[_qualityButton.accessibilityHint stringByAppendingFormat:@"\n静止补帧  %d × %d  ·  %@",[d[@"captureW"] intValue],[d[@"captureH"] intValue],_player.decoderName?:@"准备解码"];
  }else _qualityButton.accessibilityHint=_qualityButton.enabled?(_player?@"视频连接中…":@"兼容画面"):@"请更新 Mac 端";
- _qualityInfo.text=_qualityButton.accessibilityHint;
+ _qualitySummary=level>=1&&level<=4?[NSString stringWithFormat:@"%d × %d   ·   %.1f Mbps   ·   %@",[d[@"videoW"] intValue],[d[@"videoH"] intValue],[d[@"videoRate"] doubleValue]/1e6,_qualityChoices[level]]:_qualityButton.accessibilityHint;
+ if(_nativeVideo&&level>=1&&level<=4)_qualitySummary=[_qualitySummary stringByAppendingFormat:@"\n静态  %d × %d   ·   %@",[d[@"captureW"] intValue],[d[@"captureH"] intValue],_player.decoderName?:@"准备解码"];
+ _qualityInfo.text=_qualitySummary;
  _keyboardCapable=[d[@"keyboardCapable"] boolValue];
  _keyboardButton.enabled=_keyboardCapable&&[d[@"touchOK"] boolValue]&&_inputMode!=2;
  _keyboardButton.alpha=_keyboardButton.enabled?1:.4;
@@ -780,11 +946,11 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  _supportsCarry=[d[@"dragSwitch"] boolValue];
  if((!_carrySeq&&(![_targetDisplay isEqual:d[@"display"]]||![_targetGeneration isEqual:d[@"generation"]]))||![d[@"touchOK"] boolValue])[self cancelTouch];
  BOOL changed=![_targetGeneration isEqual:d[@"generation"]];
- if(changed)_hideRemote=NO;
+ if(changed){_hideRemote=NO;[self resetZoom];}
  _layout=[d[@"layout"] isKindOfClass:NSArray.class]?d[@"layout"]:nil;
  _primary=[d[@"primary"] boolValue];
  _swapButton.enabled=_layout.count==8;
- _sourceLabel.text=_primary?@"Mac 主屏":@"iPad 副屏";
+ _sourceLabel.text=_primary?@"主屏":@"副屏";
  _targetDisplay=d[@"display"];_targetGeneration=d[@"generation"];
  _cursorCapable=[d[@"cursorLayer"] boolValue];
  _fastPointer=[d[@"fastPointer"] boolValue];_touchOK=[d[@"touchOK"] boolValue];_hostLocked=[d[@"touchLocked"] boolValue];
@@ -948,11 +1114,12 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
 }
 -(void)updateHint{
  _inputButton.accessibilityHint=_hostLocked?@"Mac 已锁定触控":(!_touchOK?@"请在 Mac 点「触控授权」":(_inputMode==2?@"仅查看画面":(_inputMode==1?@"长按拖动 · 双指轻点右键":@"长按右键 · 双指滚动")));
- _touchHint.text=_touchOK&&_inputMode!=2?@"双指轻点右键  ·  三指左右切换桌面\n三指上滑调度中心  ·  下滑查看应用窗口":_inputButton.accessibilityHint;
+ _touchHint.text=_touchOK?@"":_inputButton.accessibilityHint;
 }
 -(void)paintCursor{
  [UIView performWithoutAnimation:^{
-  self.arrow.center=CGPointMake(self.padCursor.x+11,self.padCursor.y+14);
+  CGPoint tip=[self.display convertPoint:self.padCursor toView:self.board];
+  self.arrow.center=CGPointMake(tip.x+11,tip.y+14);
   self.arrow.hidden=self.switching||self.landOnFrame||!self.localCursor||!self.drawer.hidden||!self.viewing;
  }];
 }
@@ -967,12 +1134,19 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  }
  [self paintCursor];
 }
+-(void)followCursor{
+ if(_viewZoom<=1){[self paintCursor];return;}
+ CGPoint tip=[_display convertPoint:_padCursor toView:_board],center=_display.center;
+ center.x+=MAX(16,MIN(1008,tip.x))-tip.x;
+ center.y+=MAX(16,MIN(752,tip.y))-tip.y;
+ [self setViewZoom:_viewZoom center:center];
+}
 -(void)advanceCursor:(CGPoint)delta final:(BOOL)final{
  // Local feedback runs for every pan update, even if no packet is due.
  CGPoint next=CGPointMake(_padCursor.x+delta.x*1.35,_padCursor.y+delta.y*1.35),landing;
  if(deckCross(_layout,[self viewport],next,&landing)){[self switchToOther:landing];return;}
  _padCursor=[self bounded:next];
- [self paintCursor];
+ [self followCursor];
  double t=NSProcessInfo.processInfo.systemUptime;
  if(!final&&t-_lastMoveSent<.024)return;
  _lastMoveSent=t;
@@ -985,7 +1159,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  [NSUserDefaults.standardUserDefaults setInteger:_inputMode forKey:@"inputMode17"];
  [self updateHint];[self refreshCursor];
 }
--(void)suspended:(NSNotification*)note{[self hidePicker];[self cancelTileDrag];[self hideKeyboard];[self cancelTouch];}
+-(void)suspended:(NSNotification*)note{_pinching=NO;[self hidePicker];[self cancelTileDrag];[self hideKeyboard];[self cancelTouch];}
 -(void)cancelTouch{
  _relativeDrag=NO;
  if(_carrySeq){[_link send:@{@"dropCarry":@(_carrySeq)}];_carrySeq=0;_passiveSwitch=YES;}
@@ -1017,11 +1191,11 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  if(!final&&_fastPointer&&([op isEqual:@"move"]||[op isEqual:@"drag"]))[_link sendPosition:event];
  else [_link send:event];
  if(_localCursor&&![op isEqual:@"tap"]&&![op isEqual:@"right"]){
-  if(_dragging){_finger.center=p;_finger.hidden=NO;}
+  if(_dragging){_finger.center=[_display convertPoint:p toView:_board];_finger.hidden=NO;}
   else _finger.hidden=YES;
   return;
  }
- _finger.center=p;_finger.hidden=NO;
+ _finger.center=[_display convertPoint:p toView:_board];_finger.hidden=NO;
  double gesture=_lastGesture;
  __weak Deck *weak=self;
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
@@ -1036,7 +1210,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  [self sendTouch:@"tap" point:p delta:CGPointZero];
 }
 -(void)twoTap:(DeckSecondaryTap*)g{
- if(![self canTouch]||_dragging||g.extraContact)return;
+ if(_pinching||![self canTouch]||_dragging||g.extraContact)return;
  CGPoint p=_inputMode==1?_padCursor:(g.hasPair?g.midpoint:[g locationInView:_display]);
  [self sendTouch:@"right" point:p delta:CGPointZero];
 }
@@ -1067,7 +1241,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
    _holdPoint=p;[self switchToOther:landing];return;
   }
   _padCursor=[self bounded:next];
-  _holdPoint=p;[self paintCursor];
+  _holdPoint=p;[self followCursor];
  }
  if(end){_dragging=NO;[self sendTouch:@"up" point:_padCursor delta:CGPointZero];}
  else if(NSProcessInfo.processInfo.systemUptime-_lastGesture>=.016)[self sendTouch:@"drag" point:_padCursor delta:CGPointZero];
@@ -1082,12 +1256,14 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  [self sendTouch:op point:_threePoint delta:CGPointZero];
 }
 -(void)pan:(UIPanGestureRecognizer*)g{
+ if(_pinching)return;
  if([self dragInTransit:g]){[g setTranslation:CGPointZero inView:_display];return;}
  if(_switching||_landOnFrame){[g setTranslation:CGPointZero inView:_display];return;}
  if(![self canTouch]||g.state==UIGestureRecognizerStateCancelled||g.state==UIGestureRecognizerStateFailed){[self cancelTouch];return;}
  BOOL track=_inputMode==1;
  CGPoint p=[g locationInView:_display],delta=[g translationInView:_display];
  NSInteger fingers=g.numberOfTouches;
+ if(_panKind>=2||fingers>=2)delta=[g translationInView:_board];
  if(g.state==UIGestureRecognizerStateBegan){
   _panKind=fingers;_threeSent=NO;_threeDelta=CGPointZero;_scrollVelocity=_scrollRemainder=CGPointZero;
   if(fingers==3)_threePoint=track?_padCursor:[self bounded:p];
@@ -1147,7 +1323,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
   // Apply the same signed gain to the motion and its inertial tail. Keep
   // subpixel travel across updates so low sensitivity still scrolls smoothly.
   CGFloat scale=_reverseScroll?-_scrollSpeed:_scrollSpeed;
-  CGPoint velocity=[g velocityInView:_display];
+  CGPoint velocity=[g velocityInView:_board];
   _scrollVelocity=CGPointMake(velocity.x*scale,velocity.y*scale);_lastScroll=NSProcessInfo.processInfo.systemUptime;
   CGFloat dx=delta.x*scale+_scrollRemainder.x,dy=delta.y*scale+_scrollRemainder.y;
   _scrollRemainder=CGPointMake(dx-round(dx),dy-round(dy));
@@ -1170,7 +1346,7 @@ static BOOL deckCross(NSArray *layout,CGRect v,CGPoint p,CGPoint *landing){
  if(_viewing&&(_primary||_switching))[_link send:@{@"showMain":@NO}];
  if(_primary||_switching)_padCursor=CGPointMake(512,384);
  _passiveSwitch=_switching=_landOnFrame=NO;
- _viewing=!_viewing;[self closeDrawer];_display.hidden=!_viewing;_display.image=nil;_requested=0;
+ [self resetZoom];_viewing=!_viewing;[self closeDrawer];_display.hidden=!_viewing;_display.image=nil;_requested=0;
  if(_viewing&&_supportsMotion){_retries=0;[self beginVideo];}
 }
 @end

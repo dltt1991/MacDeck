@@ -8,7 +8,7 @@ def call(*args):
 def ctl(*args):call('xcrun','simctl',args[0],sim,*args[1:])
 with tempfile.TemporaryDirectory() as tmp:
  os.chdir(tmp)
- for f in ['Mac.m','DeckStyle.h','DeckPointer.h','DeckTyping.h','DeckLauncher.h','DeckPicker.h','Motion.h','Player.h','Screen.h','Pad.m','Link.h','Pad.plist','Mac.plist','icon.png','build.sh','decoder-build.sh']:shutil.copy2(base/f,f)
+ for f in ['Mac.m','DeckStyle.h','DeckPointer.h','DeckTyping.h','DeckLauncher.h','DeckPicker.h','DeckGlyphs.h','Motion.h','Player.h','Screen.h','Pad.m','Link.h','Pad.plist','Mac.plist','icon.png','build.sh','decoder-build.sh']:shutil.copy2(base/f,f)
  call('bash',str(base/'decoder-build.sh'))
  Path('build').mkdir(exist_ok=True)
  shutil.copytree(base/'build/decoder','build/decoder')
@@ -57,7 +57,8 @@ with tempfile.TemporaryDirectory() as tmp:
  p=Path('Pad.m');s=p.read_text().replace('@interface Deck:UIViewController','''@interface GestureFixture:NSObject
 @property UIGestureRecognizerState state;
 @property NSUInteger numberOfTouches;
-@property CGPoint point,delta,velocity;
+@property CGPoint point,delta,velocity,origin,center;
+@property CGFloat scale;
 @end
 @implementation GestureFixture
 -(CGPoint)locationInView:(UIView*)v{return _point;}
@@ -152,8 +153,41 @@ with tempfile.TemporaryDirectory() as tmp:
     g.numberOfTouches=2;g.delta=CGPointMake(0,1);[self pan:(id)g];
    }
    g.state=UIGestureRecognizerStateEnded;g.numberOfTouches=0;[self pan:(id)g];
+   NSCAssert(deckPinchIntent(14,3)==1&&deckPinchIntent(-15,2)==1,@"pinch direction");
+   NSCAssert(deckPinchIntent(3,15)==-1&&deckPinchIntent(4,4)==0,@"scroll or tap");
+   GestureFixture *zoom=[GestureFixture new];
+   zoom.origin=zoom.center=CGPointMake(256,192);
+   for(int mode=0;mode<=1;mode++){
+    self.inputMode=mode;[self refreshCursor];
+    self.localZoom=NO;
+    zoom.state=UIGestureRecognizerStateBegan;zoom.scale=1.02;[self pinch:(id)zoom];
+    zoom.state=UIGestureRecognizerStateChanged;zoom.scale=1.3;[self pinch:(id)zoom];
+    self.lastZoomStep=0;zoom.scale=1.29;[self pinch:(id)zoom];
+    zoom.scale=.9;[self pinch:(id)zoom];
+    zoom.state=UIGestureRecognizerStateEnded;[self pinch:(id)zoom];
+    NSCAssert(!self.pinching&&self.viewZoom==1,@"remote zoom only");
+    self.localZoom=YES;
+    zoom.state=UIGestureRecognizerStateBegan;zoom.scale=2;[self pinch:(id)zoom];
+    CGPoint anchor=[self.display convertPoint:zoom.origin fromView:self.board];
+    CGPoint point=[self.display convertPoint:CGPointMake(512,384) fromView:self.board];
+    NSCAssert(self.viewZoom==2&&!self.zoomBadge.hidden&&hypot(anchor.x-256,anchor.y-192)<.01,@"pinch anchor");
+    NSCAssert(hypot(point.x-384,point.y-288)<.01,@"inverse mapping");
+    if(mode==1){
+     CGPoint tip=[self.display convertPoint:self.padCursor toView:self.board];
+     NSCAssert(hypot(tip.x-self.arrow.frame.origin.x-2,tip.y-self.arrow.frame.origin.y-2)<.01,@"zoomed arrow");
+    }
+    zoom.state=UIGestureRecognizerStateChanged;zoom.scale=8;[self pinch:(id)zoom];
+    NSCAssert(self.viewZoom==4,@"maximum");
+    zoom.state=UIGestureRecognizerStateEnded;[self pinch:(id)zoom];
+    zoom.delta=CGPointMake(3000,-3000);[self moveZoom:(id)zoom];
+    NSCAssert(CGRectContainsRect(self.display.frame,self.board.bounds),@"bounded pan");
+    [self.zoomBadge sendActionsForControlEvents:UIControlEventTouchUpInside];
+    NSCAssert(self.viewZoom==1&&CGAffineTransformIsIdentity(self.display.transform)&&self.zoomBadge.hidden,@"restore");
+   }
+   self.localZoom=NO;
    self.scrollSpeed=1;
-   self.inputMode=2;[self refreshCursor];
+   self.inputMode=2;
+   zoom.state=UIGestureRecognizerStateBegan;[self pinch:(id)zoom];NSCAssert(!self.pinching,@"lock prevents zoom hotkeys");[self refreshCursor];
    NSCAssert(!self.hideRemote&&self.arrow.hidden,@"view only restores captured cursor");
    [self sendTouch:@"right" point:CGPointMake(512,384) delta:CGPointZero];
    self.inputMode=0;[self refreshCursor];
@@ -165,6 +199,8 @@ with tempfile.TemporaryDirectory() as tmp:
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{
    [self.inputButton sendActionsForControlEvents:UIControlEventTouchUpInside];
    NSCAssert(self.menuCard && ![self canTouch],@"input popup");
+   self.zoomChoice.selectedSegmentIndex=1;[self.zoomChoice sendActionsForControlEvents:UIControlEventValueChanged];
+   NSCAssert(self.localZoom&&[NSUserDefaults.standardUserDefaults boolForKey:@"localPinchZoom"],@"local zoom saved");
    self.speedSlider.value=1.5;[self.speedSlider sendActionsForControlEvents:UIControlEventValueChanged];
    self.reverseSwitch.on=NO;[self.reverseSwitch sendActionsForControlEvents:UIControlEventValueChanged];
    NSDictionary *saved=[NSUserDefaults.standardUserDefaults dictionaryForKey:@"scrollOptions"];
@@ -174,6 +210,9 @@ with tempfile.TemporaryDirectory() as tmp:
    }
    NSCAssert(self.inputMode==1&&!self.menuCard,@"input option");
    [self.inputButton sendActionsForControlEvents:UIControlEventTouchUpInside];
+   NSCAssert(self.zoomChoice.selectedSegmentIndex==1,@"zoom choice");
+   self.zoomChoice.selectedSegmentIndex=0;[self.zoomChoice sendActionsForControlEvents:UIControlEventValueChanged];
+   NSCAssert(!self.localZoom,@"app zoom");
    NSCAssert(self.speedSlider.value==1.5&&!self.reverseSwitch.on,@"reopen options");
    [(UIButton*)[self.menuCard viewWithTag:620] sendActionsForControlEvents:UIControlEventTouchUpInside];
    NSCAssert(self.scrollSpeed==.5&&self.reverseScroll,@"reset scroll options");
@@ -261,9 +300,10 @@ with tempfile.TemporaryDirectory() as tmp:
  events=events[:i]
  actions=[line.split()[1] for line in events[3:-3] if not line.startswith('TOUCH drag ')]
  swipes=['overview','tap','appWindows','tap','nextSpace','tap','previousSpace','tap']
- assert actions==['down','up','right','right','scroll']+(['scroll','coast']+swipes)*2+['scroll']*4,events
+ assert actions==['down','up','right','right','scroll']+(['scroll','coast']+swipes)*2+['scroll']*4+['zoomIn','zoomOut']*2,events
  assert [e for e in events if e.startswith('TOUCH right')]==['TOUCH right 0.685 0.641','TOUCH right 0.250 0.250'],events
  assert 'TOUCH overview 0.156 0.156' in events,events
+ assert [e for e in events if e.startswith('TOUCH zoomIn')]==['TOUCH zoomIn 0.250 0.250','TOUCH zoomIn 0.685 0.641'],events
  scroll=[line for line in (base/'build/test-encoder.log').read_text().splitlines() if line.startswith('SCROLL ')]
  assert scroll[:5]==['SCROLL 0 10']+['SCROLL -10 24','SCROLL -200 400']*2,scroll
  assert sum(int(line.split()[-1]) for line in scroll[5:])==1,scroll
@@ -272,4 +312,4 @@ with tempfile.TemporaryDirectory() as tmp:
  log=(base/'build/test-encoder.log').read_text()
  levels=[line for line in log.splitlines() if line.startswith("LEVEL ")]
  assert levels[:4]==["LEVEL 2 1280 960","LEVEL 1 960 720","LEVEL 3 1600 1200","LEVEL 4 2048 1536"],levels
- print("PASS quality, playback, still, both three-finger modes, two-finger context menu, reverse half-speed, sensitivity, inertia and settings",levels[:4])
+ print("PASS app/local pinch zoom, pan, reset, coordinates, quality, playback, still, both three-finger modes, two-finger context menu, reverse half-speed, sensitivity, inertia and settings",levels[:4])
